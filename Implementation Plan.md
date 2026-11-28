@@ -190,7 +190,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -203,10 +203,6 @@ Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identic
 
 Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`). Each one runs in its own session, alone on the machine, and does three things in order: profile its step with `samply` and name the hotspots; write the strategy in `performance.md` (cause, options, expected gain, accuracy risk under the rule above) and stop for the user's approval of it and of a stop condition; then implement, re-measure on the 12.1 benchmark (50k at 1, 4 and 10 threads, and 1M where the step runs there) and record before and after. Numbers below are kyto / scanpy at 50k cells, 10 threads, from Nov 27, 2026. (added Nov 28, 2026, at the user's request)
 
-- [ ] **12.5 Approximate neighbours (HNSW).** 5.29 / 0.33 s (16x slower), slower than kyto's exact search at 50k and flat from 4 threads up (insertion is sequential for R11); 573 s of the 950 s approximate run at 1M. Recall of at least 0.99 against exact stays. Carries 6.18's HNSW part.
-  - Hotspots (12.1 profile, Nov 28): distances (`kernels::RowPairs`) 41.0%, `neighbors_hnsw::Index::search_layer` 39.8%, the candidate `BinaryHeap` pops 11.4% and `into_sorted_vec` 2.9%. Recall at 50k: 0.9995 (scanpy's pynndescent: 0.889).
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4, plus recall stated.
 - [ ] **12.6 UMAP.** 15.9 / 14.1 s (1.1x slower) but the largest share of the 50k run, and about 340 s at 1M. Carries 6.15 (libm `pow` was about 58% of the SGD).
   - Hotspots (12.1 profile, Nov 28): `umap::layout` 43%, libm (`libsystem_m`, unsymbolized; `pow` per 6.15) about 20%, `umap_spectral::extend` 3.4%; CPU time equals wall time, so the step runs on one thread.
   - Depends: 12.1 (first pass)
@@ -227,3 +223,6 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
   - Hotspots (12.1 profile, Nov 28, 1 thread): tile decode (`ZSTD_decompressSequences`) 21.1%, `PcaAccumulator::fold_rows` closures 25.1% (f64 accumulation), `GeneSelection::apply` 6.8%, `Kernels::log1p` 6.4%, `cell_block::check_parts` 5.6%.
   - Depends: 12.1 (first pass)
   - Done when: as 12.4, without losing the 4 and 10 thread times.
+- [ ] **12.11 Neighbours by cluster blocks on the matrix unit.** 12.5's option F (`performance.md`, "Approximate neighbours (task 12.5)"). Cluster the embedding into about √n clusters (Lloyd's, its distances on 12.4's `f32` product). Then search each cluster's cells, as one query block, against the cells of the clusters nearest to it, with 12.4's `f32` product filter and exact `f64` re-rank. Estimate: about 2e12 flops at 1M cells with 20 clusters probed, so seconds at 1M (exact search 84 s, HNSW 573 s at 10 threads), and below exact search at 50k too. Two variants, to choose in the strategy: **exact**, where a cluster is skipped only when a triangle-inequality bound (distance to the centroid minus the cluster's radius) proves it holds no neighbour, so the graph is 12.4's bit for bit, and it can replace exact search's brute force; or **approximate**, with a fixed number of clusters probed, which needs recall against exact as 12.5's floors (mean ≥ 0.99, no cell below 0.5, Leiden ARI ≥ 0.999) and a `deviations.md` row. Which variant, and whether `search` gets a new value or this replaces the internals of `exact` or `approximate`, is decided with the user in the strategy. (added Nov 28, 2026, at the user's request, from 12.5)
+  - Depends: 12.4
+  - Done when: as 12.4, measured at 50k (1, 4, 10 threads) and 1M (10 threads), with the graph bit-identical to exact search (exact variant) or the recall stated and inside the floors (approximate variant).

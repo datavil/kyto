@@ -90,19 +90,19 @@ pub(crate) fn approximate(
         .par_chunks_mut(QUERY_BLOCK * k)
         .enumerate()
         .try_for_each_init(
-            || Visited::new(n),
-            |visited, (block, out)| {
+            || (Search::new(n), Vec::with_capacity(ef)),
+            |(search, rows), (block, out)| {
                 control.check()?;
                 let start = block * QUERY_BLOCK;
-                let mut rows = Vec::with_capacity(ef);
                 let mut key = [0.0];
                 for (query, out) in (start..).zip(out.chunks_exact_mut(k)) {
                     let query_id = query as u32;
+                    index.search_layer(index.row(query_id), &[query_id], ef, 0, search);
                     rows.clear();
                     rows.extend(
-                        index
-                            .search_layer(index.row(query_id), &[query_id], ef, 0, visited)
-                            .into_iter()
+                        search
+                            .found
+                            .iter()
                             .map(|candidate| candidate.row as usize)
                             .filter(|&row| row != query),
                     );
@@ -111,7 +111,7 @@ pub(crate) fn approximate(
                         rows.extend((0..n).filter(|&row| row != query));
                     }
                     let mut found = Nearest::new(k);
-                    for &row in &rows {
+                    for &row in rows.iter() {
                         space.keys(query, row, &mut key);
                         found.offer(key[0], row as u32);
                     }
@@ -186,18 +186,72 @@ impl Visited {
     }
 }
 
+/// One thread's buffers for layer searches, kept from one search to the next (task 12.5:
+/// no allocation a search). After [`Index::search_layer`], `found` holds its result.
+struct Search {
+    visited: Visited,
+    candidates: BinaryHeap<Reverse<Candidate>>,
+    nearest: BinaryHeap<Candidate>,
+    /// The last search's rows, nearest first.
+    found: Vec<Candidate>,
+}
+
+impl Search {
+    fn new(n: usize) -> Self {
+        Self {
+            visited: Visited::new(n),
+            candidates: BinaryHeap::new(),
+            nearest: BinaryHeap::new(),
+            found: Vec::new(),
+        }
+    }
+}
+
+/// The insertion's buffers besides its searches, kept from one row to the next.
+#[derive(Default)]
+struct Insertion {
+    entries: Vec<u32>,
+    chosen: Vec<u32>,
+    list: Vec<u32>,
+    ranked: Vec<Candidate>,
+    pruned: Vec<u32>,
+}
+
+/// Links a row keeps on layer 0 (twice the upper layers', as in the paper).
+const BASE_LINKS: usize = 2 * HNSW_MAX_CONNECTIONS;
+/// Slots a row in the layer-0 array: its link count, then [`BASE_LINKS`] links.
+const BASE_STRIDE: usize = BASE_LINKS + 1;
+
 /// The HNSW graph: each row's links on each layer it is drawn into.
 struct Index<'a> {
     rows: &'a [f32],
     width: usize,
     kernels: Kernels,
-    /// `links[row][layer]`: the row's neighbours on that layer.
-    links: Vec<Vec<Vec<u32>>>,
+    /// Layer 0, which every row joins, in one array (task 12.5: one memory access to
+    /// reach a row's links): [`BASE_STRIDE`] slots a row, its link count first.
+    base: Vec<u32>,
+    /// `upper[row][layer - 1]`: the row's neighbours on layers 1 and up (empty for the
+    /// rows drawn at level 0, most of them).
+    upper: Vec<Vec<Vec<u32>>>,
     entry: u32,
     top: usize,
 }
 
 impl<'a> Index<'a> {
+    /// An index over `rows` (`width` values a row) with no links yet.
+    fn empty(rows: &'a [f32], width: usize) -> Self {
+        let n = rows.len() / width;
+        Self {
+            rows,
+            width,
+            kernels: Kernels::detected(),
+            base: vec![0; n * BASE_STRIDE],
+            upper: vec![Vec::new(); n],
+            entry: 0,
+            top: 0,
+        }
+    }
+
     /// Insert every row of `rows` (`width` values a row), in the seed's order.
     fn build(
         rows: &'a [f32],
@@ -205,22 +259,22 @@ impl<'a> Index<'a> {
         seed: u64,
         control: &RunControl,
     ) -> Result<Self, KytoError> {
+        let mut index = Self::empty(rows, width);
         let n = rows.len() / width;
-        let mut index = Self {
-            rows,
-            width,
-            kernels: Kernels::detected(),
-            links: vec![Vec::new(); n],
-            entry: 0,
-            top: 0,
-        };
-        let mut visited = Visited::new(n);
+        let mut search = Search::new(n);
+        let mut insertion = Insertion::default();
         let mut levels = Levels::new(seed);
         for (count, row) in insertion_order(n, seed).into_iter().enumerate() {
             if count % INSERT_CHECK == 0 {
                 control.check()?;
             }
-            index.insert(row as u32, levels.next(), count == 0, &mut visited);
+            index.insert(
+                row as u32,
+                levels.next(),
+                count == 0,
+                &mut search,
+                &mut insertion,
+            );
         }
         Ok(index)
     }
@@ -228,6 +282,32 @@ impl<'a> Index<'a> {
     fn row(&self, row: u32) -> &'a [f32] {
         let start = row as usize * self.width;
         &self.rows[start..start + self.width]
+    }
+
+    /// The row's neighbours on `layer`.
+    fn links(&self, row: u32, layer: usize) -> &[u32] {
+        if layer == 0 {
+            let start = row as usize * BASE_STRIDE;
+            let count = self.base[start] as usize;
+            &self.base[start + 1..start + 1 + count]
+        } else {
+            &self.upper[row as usize][layer - 1]
+        }
+    }
+
+    /// Replace the row's neighbours on `layer` with `links` (at most
+    /// [`Self::max_links`]).
+    fn set_links(&mut self, row: u32, layer: usize, links: &[u32]) {
+        debug_assert!(links.len() <= Self::max_links(layer));
+        if layer == 0 {
+            let start = row as usize * BASE_STRIDE;
+            self.base[start] = links.len() as u32;
+            self.base[start + 1..start + 1 + links.len()].copy_from_slice(links);
+        } else {
+            let list = &mut self.upper[row as usize][layer - 1];
+            list.clear();
+            list.extend_from_slice(links);
+        }
     }
 
     /// The squared Euclidean distance between `query` and row `row`.
@@ -241,25 +321,31 @@ impl<'a> Index<'a> {
     /// The most links a row keeps on `layer`.
     fn max_links(layer: usize) -> usize {
         if layer == 0 {
-            2 * HNSW_MAX_CONNECTIONS
+            BASE_LINKS
         } else {
             HNSW_MAX_CONNECTIONS
         }
     }
 
     /// The paper's Algorithm 2: the `ef` nearest rows to `query` on `layer` reached from
-    /// `entries`, nearest first.
+    /// `entries`, nearest first, into `search.found`.
     fn search_layer(
         &self,
         query: &[f32],
         entries: &[u32],
         ef: usize,
         layer: usize,
-        visited: &mut Visited,
-    ) -> Vec<Candidate> {
+        search: &mut Search,
+    ) {
+        let Search {
+            visited,
+            candidates,
+            nearest: found,
+            found: out,
+        } = search;
         visited.clear();
-        let mut candidates = BinaryHeap::new();
-        let mut found = BinaryHeap::with_capacity(ef + 1);
+        candidates.clear();
+        found.clear();
         for &row in entries {
             if visited.insert(row) {
                 let entry = Candidate {
@@ -277,7 +363,7 @@ impl<'a> Index<'a> {
             if found.len() >= ef && found.peek().is_some_and(|worst| nearest > *worst) {
                 break;
             }
-            for &row in &self.links[nearest.row as usize][layer] {
+            for &row in self.links(nearest.row, layer) {
                 if !visited.insert(row) {
                     continue;
                 }
@@ -294,14 +380,18 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        found.into_sorted_vec()
+        // Rows are distinct and (distance, row) is a total order, so sorting gives what
+        // `into_sorted_vec` gave.
+        out.clear();
+        out.extend(found.drain());
+        out.sort_unstable();
     }
 
     /// The paper's Algorithm 4 (no extension, no pruned fill): walk `candidates` nearest
     /// first and keep one unless it is nearer to a kept row than to the query, up to
-    /// `max` rows.
-    fn select(&self, candidates: &[Candidate], max: usize) -> Vec<u32> {
-        let mut kept: Vec<u32> = Vec::with_capacity(max);
+    /// `max` rows, into `kept`.
+    fn select(&self, candidates: &[Candidate], max: usize, kept: &mut Vec<u32>) {
+        kept.clear();
         for candidate in candidates {
             if kept.len() == max {
                 break;
@@ -314,46 +404,63 @@ impl<'a> Index<'a> {
                 kept.push(candidate.row);
             }
         }
-        kept
     }
 
     /// The paper's Algorithm 1: link `row` at `level` into the graph.
-    fn insert(&mut self, row: u32, level: usize, first: bool, visited: &mut Visited) {
-        self.links[row as usize] = vec![Vec::new(); level + 1];
+    fn insert(
+        &mut self,
+        row: u32,
+        level: usize,
+        first: bool,
+        search: &mut Search,
+        insertion: &mut Insertion,
+    ) {
+        self.upper[row as usize] = vec![Vec::new(); level];
         if first {
             self.entry = row;
             self.top = level;
             return;
         }
         let query = self.row(row);
-        let mut entries = vec![self.entry];
+        let Insertion {
+            entries,
+            chosen,
+            list,
+            ranked,
+            pruned,
+        } = insertion;
+        entries.clear();
+        entries.push(self.entry);
         for layer in (level + 1..=self.top).rev() {
-            let nearest = self.search_layer(query, &entries, 1, layer, visited);
-            entries = vec![nearest[0].row];
+            self.search_layer(query, entries, 1, layer, search);
+            entries.clear();
+            entries.push(search.found[0].row);
         }
         for layer in (0..=level.min(self.top)).rev() {
-            let found = self.search_layer(query, &entries, HNSW_EF_CONSTRUCTION, layer, visited);
+            self.search_layer(query, entries, HNSW_EF_CONSTRUCTION, layer, search);
             let max = Self::max_links(layer);
-            let chosen = self.select(&found, max);
-            for &neighbour in &chosen {
-                let mut list = std::mem::take(&mut self.links[neighbour as usize][layer]);
+            self.select(&search.found, max, chosen);
+            for &neighbour in chosen.iter() {
+                list.clear();
+                list.extend_from_slice(self.links(neighbour, layer));
                 list.push(row);
                 if list.len() > max {
                     let centre = self.row(neighbour);
-                    let mut ranked: Vec<Candidate> = list
-                        .iter()
-                        .map(|&other| Candidate {
-                            distance: self.distance(centre, other),
-                            row: other,
-                        })
-                        .collect();
+                    ranked.clear();
+                    ranked.extend(list.iter().map(|&other| Candidate {
+                        distance: self.distance(centre, other),
+                        row: other,
+                    }));
                     ranked.sort_unstable();
-                    list = self.select(&ranked, max);
+                    self.select(ranked, max, pruned);
+                    self.set_links(neighbour, layer, pruned);
+                } else {
+                    self.set_links(neighbour, layer, list);
                 }
-                self.links[neighbour as usize][layer] = list;
             }
-            self.links[row as usize][layer] = chosen;
-            entries = found.iter().map(|candidate| candidate.row).collect();
+            self.set_links(row, layer, chosen);
+            entries.clear();
+            entries.extend(search.found.iter().map(|candidate| candidate.row));
         }
         if level > self.top {
             self.entry = row;
@@ -432,14 +539,7 @@ mod tests {
         // Rows on a line: 0 at 0, 1 at 1, 2 at 2, 3 at -1. From a query at 0 (row 0),
         // row 2 is nearer to row 1 than to the query, so only 1 and 3 are kept.
         let rows = [0.0_f32, 1.0, 2.0, -1.0];
-        let index = Index {
-            rows: &rows,
-            width: 1,
-            kernels: Kernels::detected(),
-            links: vec![Vec::new(); 4],
-            entry: 0,
-            top: 0,
-        };
+        let index = Index::empty(&rows, 1);
         let candidates: Vec<Candidate> = [1_u32, 3, 2]
             .iter()
             .map(|&row| Candidate {
@@ -447,8 +547,31 @@ mod tests {
                 row,
             })
             .collect();
-        assert_eq!(index.select(&candidates, 4), vec![1, 3]);
-        assert_eq!(index.select(&candidates, 1), vec![1]);
+        let mut kept = vec![9];
+        index.select(&candidates, 4, &mut kept);
+        assert_eq!(kept, [1, 3]);
+        index.select(&candidates, 1, &mut kept);
+        assert_eq!(kept, [1]);
+    }
+
+    #[test]
+    fn links_round_trip_on_every_layer() {
+        let rows = [0.0_f32; 6];
+        let mut index = Index::empty(&rows, 2);
+        index.upper[1] = vec![Vec::new(); 2];
+        let full: Vec<u32> = (0..BASE_LINKS as u32).collect();
+        index.set_links(1, 0, &full);
+        index.set_links(1, 2, &[2, 0]);
+        index.set_links(2, 0, &[0]);
+        assert_eq!(index.links(1, 0), full.as_slice());
+        assert_eq!(index.links(1, 1), &[] as &[u32]);
+        assert_eq!(index.links(1, 2), &[2, 0]);
+        assert_eq!(index.links(2, 0), &[0]);
+        assert_eq!(index.links(0, 0), &[] as &[u32]);
+        // A shorter list replaces a longer one; the row after it is untouched.
+        index.set_links(1, 0, &[2]);
+        assert_eq!(index.links(1, 0), &[2]);
+        assert_eq!(index.links(2, 0), &[0]);
     }
 
     #[test]
@@ -459,9 +582,23 @@ mod tests {
             .flat_map(|cell| [(cell % 20) as f32, (cell / 20) as f32])
             .collect();
         let index = Index::build(&rows, 2, 7, &RunControl::new()).unwrap();
-        let mut visited = Visited::new(400);
+        assert!((0..400).all(|row| index.links(row, 0).len() <= BASE_LINKS));
+        let mut search = Search::new(400);
         for row in 0..400_u32 {
-            let found = index.search_layer(index.row(row), &[row], 16, 0, &mut visited);
+            index.search_layer(index.row(row), &[row], 16, 0, &mut search);
+            let found = search.found.clone();
+            // The buffers kept from the earlier searches change nothing.
+            let mut fresh = Search::new(400);
+            index.search_layer(index.row(row), &[row], 16, 0, &mut fresh);
+            assert_eq!(fresh.found.len(), found.len());
+            assert!(
+                fresh
+                    .found
+                    .iter()
+                    .zip(&found)
+                    .all(|(left, right)| left.row == right.row
+                        && left.distance.to_bits() == right.distance.to_bits())
+            );
             assert_eq!(found[0].row, row);
             assert_eq!(found[0].distance, 0.0);
             let (x, y) = (row % 20, row / 20);

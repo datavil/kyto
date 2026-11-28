@@ -1167,6 +1167,179 @@ the exact `f64` re-rank (`RowPairs`) is 0.01 s.
   integers) sends rows past the candidate limit back to brute force: slower there, never
   different. Off macOS the product runs on `faer` (one thread a block), unmeasured here.
 
+## Approximate neighbours (task 12.5)
+
+### Profile and measurements (phase 1, Nov 28, 2026)
+
+At `32e92e4` (12.4 landed), release extension with 12.1's build flags (`--features wgpu`, line
+tables). Data: 12.1's 50k store (`kyto_out.kyto`, its `X_pca`, 49,888 x 50) and the first
+50k and 200k cells of the 1M run's `X_pca` (`out-exact-124.kyto`). Time: the neighbour search
+alone (`kyto-12-5/proto/knn_only.py` on the ZKT7 volume: the `X_pca` read timed apart and
+subtracted). **The machine was not quiet** (1-minute load average 4 to 9; another session was
+compiling, and a game client was idle), so the seconds are rough. The build/query split comes
+from a temporary timer and counters in a scratch build; that patch was reverted.
+
+| Data, threads | HNSW total | HNSW build (one thread) | HNSW query | exact (12.4) |
+|---|---|---|---|---|
+| 50k suite, 1 | 8.3-8.8 s | 4.6 s | 3.6 s | 1.06 s |
+| 50k suite, 4 | 5.8 s | 4.6 s | 1.1 s | - |
+| 50k suite, 10 | 5.5-5.7 s | 4.6 s | 0.77 s | 0.32 s |
+| 50k of the 1M embedding, 10 | 9.4 s | 8.0 s | 1.4 s | 0.34 s |
+| 200k of the 1M embedding, 10 | 74 s | 60 s | 14 s | 3.5 s |
+| 1M, 10 (12.1 and 12.4, quiet machine) | 573 s | about 505 s (est.) | about 67 s (est.) | 84 s |
+
+The 1M split is estimated from 12.1's 842 s on 1 thread and 573 s on 10: the query scales by
+about 5x on the M4's 4P + 6E cores and the build does not scale.
+
+Distance calls at 50k (suite data, counted): the build makes 108 million calls in its layer
+searches (`ef_construction` 200), and 59 million in the link heuristic (`select`, including
+the re-ranking of overfull reverse lists). The query makes 126 million (about 2,500 a cell at
+`ef` 128) plus 6.3 million exact re-ranks. That is 300 million single-pair `f64` distances
+in all; 12.4's exact search computes 2.5 billion pairs, but as an `f32` matrix product on the
+matrix unit.
+
+`samply` (`kyto-12-5/profiles/hnsw-{1,10}.json.gz`), self time inside the search:
+
+| Threads | CPU s | `Index::search_layer` | `RowPairs` (distance kernel) | heap pops | `into_sorted_vec` | `select` | `squared_distances` (dispatch) |
+|---|---|---|---|---|---|---|---|
+| 1 | 8.8 | 46.7% | 31.2% | 12.4% | 3.5% | 2.9% | 2.0% |
+| 10 | 12.0 | 41.1% | 39.9% | 10.1% | 3.0% | 2.2% | 2.0% |
+
+`search_layer`'s self time is the graph walk itself: `links[row][layer]` (a `Vec<Vec<Vec<u32>>>`,
+three pointer hops a node), the visited stamps (a random access a neighbour), heap pushes and
+two heap allocations a search. Each distance is one dispatched kernel call on one pair, which
+widens 50 `f32` values to `f64` and sums them in 2-wide `f64` lanes: about 10 ns a pair, the same
+per-pair cost that 12.4 replaced.
+
+Recall against exact on the 50k suite data, with the parameters varied in a scratch build
+(`proto/grid.py`):
+
+| M, `ef_construction`, `ef` | Mean recall | Minimum | Cells below 0.5 | Cells below 0.9 |
+|---|---|---|---|---|
+| 24, 200, 128 (today) | 0.9995 | 0.857 | 0 | 6 |
+| 24, 200, 64 | 0.9953 | 0.714 | 0 | 204 |
+| 24, 200, 32 | 0.9752 | 0.5 | 0 | 3,166 |
+| 24, 100, 64 | 0.9918 | **0** | 4 | 629 |
+| 16, 100, 64 | 0.9837 | **0** | 16 | 1,619 |
+| 12, 64, 32 | 0.8997 | **0** | 107 | 19,180 |
+
+Lowering `ef_construction` brings back 6.17's lost cells (recall 0). Lowering `ef` only
+shortens the query (about 2x from 128 to 64), which is not where the time goes.
+
+### Cause
+
+1. **The build runs on one thread** (R11 as 6.17 implemented it: sequential inserts). It is
+   84% of the step at 50k on 10 threads and about 88% at 1M. Nothing on the query side can
+   make up for this.
+2. **Each distance is one `f64` kernel call on one pair**: 300 million of them at 50k, at about
+   10 ns each plus call overhead, while exact search does 8x the pairs in less time through
+   the matrix unit.
+3. **Memory layout**: three pointer hops a node to reach its links, a heap allocation a
+   search, rows read in graph order. It costs more as `n` grows: at 200k the query takes 18x
+   as long as at 50k for 4x the cells, and the build 7.5x.
+
+**Crossover with exact search today:** from 200k to 1M on the same embedding, exact grows
+like n^1.98 and HNSW like n^1.2. Extrapolated, HNSW only passes exact at about **10 million
+cells**, beyond what this Mac holds for a whole run. HNSW cannot beat exact search at 50k
+under any of the options below: even with perfect scaling, 300 million `f64` pairs cost more
+than 12.4's 0.27 s.
+
+### Options
+
+Gains are for 50k on 10 threads unless stated, estimated from the split above.
+
+| # | Option | Expected gain | Accuracy and R11 risk under section 12's rule |
+|---|---|---|---|
+| A | **Deterministic parallel build: batched inserts with prefix doubling** (as ParlayANN does for HNSW). Insert the seed's order in batches whose size depends only on `n` and the rows already inserted: 1, 1, 2, 4, ... up to a cap (for example 2% of the inserted rows, at most 4,096). Within a batch every row searches the frozen graph in parallel (the layer searches are about two thirds of the build's distances). Then apply the links: group each batch's reverse links by target node in insertion order, and re-prune every node in parallel; a node's new list depends only on its old list and that ordered input. | Build 4.6 s to about 1.0 s (4 to 5x on 4P + 6E), so the step goes from 5.5 s to about 1.8 s. At 1M, about 505 s to about 110 s. No gain on 1 thread. | **Changes the graph**: rows in the same batch don't see each other. That is an algorithm change: recall is measured against exact (mean ≥ 0.99, no cells below 0.5, Leiden ARI ≥ 0.999, all three in the tolerance table already) and the change gets a `deviations.md` row. **R11 holds**: batch boundaries, the frozen graph each search reads, and the order of link updates never depend on the thread count. The 6.17 risk (rows linked only into another cluster) is checked on the 50k data and the 50k generator, both at recall 0 counts. |
+| B | **`f32` distances for navigation, `f64` for the answer.** A fixed-order `f32` kernel (8 lanes, multiply then add without FMA, the same lane tree) gives the same bits on every instruction set. It is called once a node for all its unvisited links, so dispatch happens once per node, with the neighbours' rows prefetched. The final `k` keep today's exact `f64` re-rank (`Space::keys`, `Nearest`), so every distance written stays exact. | The distance kernel's 40% about 3x cheaper (twice the lanes, no widening), and dispatch once a node: about 1.4 to 1.6x on build and query, 1 thread included. | Changes the graph (navigation order on near-ties) but not the written distances. Same checks as A, and covered by the same deviation row. R11: a fixed-order kernel. |
+| C | Lower parameters (`ef` 128 to 64, or a smaller M or `ef_construction`). | Query up to 2x, the build nothing (`ef`); `ef_construction` 100 halves the build. | The table above: `ef` 64 keeps the mean (0.995) but the minimum drops to 0.71; `ef_construction` 100 brings back cells at recall 0. **Not proposed**, except possibly `ef` 64 if A + B + D miss the target, and only with the user's approval. |
+| D | **Flat layout and reused scratch.** Layer-0 links in one array, `2M` slots a row plus a count (upper layers stay sparse); the candidate and result heaps kept per thread and cleared, not allocated per search; the result set as a bounded array. | 1.2 to 1.4x at 50k, more at 1M, where the walk misses cache (the 200k numbers above). | None: the same graph and the same order bit for bit (pure data layout). Testable as identical output to today's index before A and B land. |
+| E | Relabel rows for locality (store the rows in insertion or graph order and compare by original row ID). | Little at 50k; maybe 1.3 to 2x at 1M, where 200 MB of rows don't fit in cache. | None if every tie still breaks on the original row ID. **Kept back**: only if 1M misses its target after A, B and D. |
+| F | A different route, not HNSW: **search clusters of rows on the matrix unit** (inverted file). Cluster the embedding (about √n clusters, Lloyd's on `sgemm`). Search each cluster's cells, as one block, against the cells of the clusters nearest to it, with 12.4's `f32` product and exact re-rank. With a triangle-inequality bound per cluster this can even stay exact. | Rough: about 2e12 flops at 1M with 20 clusters probed, so seconds rather than minutes at 1M (exact: 84 s). Also at 50k, where HNSW cannot win. | A new algorithm: recall at cluster borders needs care, unless the bound version stays exact. The exact version would change exact search (12.4's step, outside this task's scope), so it needs its own plan task. **Not proposed for 12.5; offered as a new task** (12.11, below). |
+
+### Defaults: when to pick exact and when HNSW
+
+- **Keep `search="exact"` the default.** After 12.4 it beats scanpy's approximate search from
+  4 threads up, it is exact, and its graph is bit-identical on any thread count. Even after
+  A + B + D, exact stays faster up to about 0.5 to 1 million cells (estimate below).
+- **No `search="auto"` in 12.5.** An automatic choice would make the graph's kind (exact or
+  approximate) depend on the cell count, an R7 surprise, and it would only pay off above about
+  1 million cells. Instead, state the measured crossover in the `neighbors` docstring
+  (`search="approximate"` pays off only above it). If F is taken later, `auto` can be decided
+  again on its numbers.
+
+### Recommended order
+
+1. **D** first (pure layout, output identical to today's index: a safe base and a byte-equal
+   test).
+2. **A** (the parallel build), the main gain on many threads.
+3. **B** (`f32` navigation with the `f64` answer), the main gain on 1 thread.
+4. Re-measure, then E only if 1M is still above target. C only with approval.
+
+Expected after A + B + D: 50k at about 0.9 s on 10 threads (5.5 s today) and about 4.5 s on 1
+thread (8.3 s). At 1M, about 60 to 75 s on 10 threads (573 s), about 8x faster, just below
+exact's 84 s. Crossover with exact: about 0.7 to 1 million cells.
+
+### Proposed stop condition (not taken)
+
+- Targets: 50k at most 1.0 s on 10 threads and 4.5 s on 1 thread, 1M at most 75 s on 10
+  threads, with the recall floors above and a 1.5-day time box.
+
+### Decision (the user, Nov 28, 2026): D only, F as task 12.11
+
+- **D is implemented. A and B are declined.** Both change the graph, so they cost a
+  deviation and recall risk. Even together with D they would only bring HNSW level with exact
+  search near 1M cells, since 12.4 made exact search 25x faster. On this Mac exact search
+  stays the better default at every size a whole run fits in. So the larger change is not
+  worth taking for HNSW.
+- **F becomes plan task 12.11** (cluster blocks on the matrix unit, exact or approximate,
+  aiming at seconds at 1M). That route can beat exact search, where HNSW cannot.
+- `search="exact"` stays the default, with no `"auto"`; the `neighbors` docstring states the
+  measured crossover.
+- **Stop condition:** D lands if the HNSW graph is byte-identical to `32e92e4`'s on 1, 4 and
+  10 threads. Time box: half a day.
+
+### Result (phase 3, Nov 28, 2026)
+
+D in `neighbors_hnsw.rs`: layer 0's links in one flat array (49 `u32` slots a row, the count
+first; upper layers stay nested, and most rows have none), and the layer searches' heaps,
+visited stamps and result buffer kept per thread, not allocated per search. The insertion's
+link and re-rank lists are reused as well. The distance kernel is unchanged. The same
+operations run in the same order: the sorted result comes from sorting distinct (distance,
+row) pairs, as `into_sorted_vec` did.
+
+**Graph:** byte-identical to `32e92e4`. SHA-256 of `indptr`, `indices` and `data`
+(`kyto-12-5/proto/digests.sh`), equal on 1, 4 and 10 threads for three cases: the 50k suite data
+(Euclidean and cosine) and 50k cells of the 1M embedding. No `deviations.md` row: the output
+is unchanged, and recall stays 6.17's 0.9995 at 50k.
+
+**Time:** `kyto-12-5/proto/time_12_5.sh --no-1m` (on the ZKT7 volume). The HNSW step of the
+12.1 benchmark (`kyto_steps.py`: the `neighbors` prefix's median minus the `pca` prefix's, 3 runs
+each, fresh processes), with the release extensions of `32e92e4` (old) and of this change (new)
+swapped in run by run, Nov 28, 2026, 22:44 to 22:48. The game client was closed and 12.6 paused;
+the 1-minute load average logged before each run was 3.9 to 10, including the benchmark's own
+threads.
+
+| HNSW step, 50k | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| old (`32e92e4`) | 8.54 s | 5.82 s | 5.45 s |
+| **new (D)** | **8.09 s** | **5.56 s** | **5.21 s** |
+| gain | 5.3% | 4.6% | 4.4% |
+| peak RSS through neighbours, old / new | 628 / 631 MB | 952 / 887 MB | 924 / 908 MB |
+| scanpy (pynndescent, recall 0.889) | 0.93 s | 0.42 s | 0.33 s |
+
+- **Stop condition met:** byte-identical graph on 1, 4 and 10 threads, inside the half day.
+  The gain is small, as phase 1's profile predicted once the layout was the only change: the
+  time goes to 300 million single-pair distances, the heaps and the sequential build, not to
+  reaching the links.
+- **1M not re-measured** (the maestro's call): D is bit-identical and its 50k gain is small, so
+  12.1's 573 s at 10 threads stands. The flat layer-0 array is 49 `u32` a row (196 MB at 1M).
+  Before, each row had its own list, whose capacity doubled to 96 slots once a reverse link
+  overfilled it.
+- Exact search stays the faster search on this Mac at every measured size (0.27 s at 50k and
+  84 s at 1M on 10 threads, against 5.2 s and 573 s). Task 12.11 (option F) is the route to
+  faster neighbours at 1M.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

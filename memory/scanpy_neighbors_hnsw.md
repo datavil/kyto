@@ -37,3 +37,12 @@ mixture of 8 clusters, sd 0.97 in 50 components, centres 15.4 apart reproduces i
 **R11:** insertion is sequential (levels and order from kyto's seed, `f64` kernel
 distances ordered by (distance, row)), queries are read-only and parallel. The `uv
 run` debug test of 8k cells takes ~2.5 min (exact search and insertion unoptimised).
+
+**Speed (12.5):** since 12.4, exact search (`f32` product filter) beats this HNSW at every size a
+whole run fits on the 16 GB Mac. At 50k on 10 threads: 0.27 s against 5.2 s. At 1M: 84 s against
+573 s. Extrapolated crossover: about 10M cells. HNSW's time is the sequential build (84% at 50k
+on 10 threads) and 300M single-pair `f64` distances. A pure layout change (flat layer-0 links,
+reused heaps) gave only 5%, graph bit-identical. A parallel build or `f32` navigation would
+change the graph and only reach exact near 1M, so the user declined both. Faster neighbours at
+scale go through 12.11 (cluster blocks on the matrix unit), not through HNSW tuning. Lowering
+`ef_construction` to 100 brings back 6.17's recall-0 cells.

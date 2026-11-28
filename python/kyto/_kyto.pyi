@@ -760,7 +760,10 @@ class Atlas:
         metric : {"euclidean", "cosine"}, default="euclidean"
             The distance.
         search : {"exact", "approximate"}, default="exact"
-            Exact blocked search, or HNSW (approximate, faster on large atlases).
+            Exact blocked search, or HNSW (approximate). Exact search is faster up to
+            millions of cells: on an Apple M4 with 50 components and 10 threads, it took
+            0.3 s at 50,000 cells and 84 s at 1,000,000, while HNSW took 5.2 s and 573 s.
+            Measured, the two would cross near 10 million cells (task 12.5).
         seed : int, default=0
             Seed of the approximate search (R7, R11).
         into : str or None, default=None
