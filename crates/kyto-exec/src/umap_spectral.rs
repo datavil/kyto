@@ -490,7 +490,7 @@ impl Operator<'_> {
 }
 
 /// The orthonormal directions `block` adds to `basis`: the basis projected off twice
-/// (sequential dot products in [`DOT_CHUNK`] row chunks), then normalised column by
+/// (dot products in [`DOT_CHUNK`] row chunks, summed in row order), then normalised column by
 /// column (modified Gram-Schmidt, twice); columns whose rest is below 1e-10 of their
 /// norm are dropped.
 fn extend(basis: Option<&Mat<f64>>, block: &Mat<f64>) -> Result<Mat<f64>, KytoError> {
@@ -515,9 +515,14 @@ fn extend(basis: Option<&Mat<f64>>, block: &Mat<f64>) -> Result<Mat<f64>, KytoEr
         for _ in 0..2 {
             for other in basis_columns.iter().chain(kept.iter()) {
                 let coefficient = dot(other, &column);
-                for (value, &o) in column.iter_mut().zip(other) {
-                    *value -= coefficient * o;
-                }
+                column
+                    .par_chunks_mut(DOT_CHUNK)
+                    .zip(other.par_chunks(DOT_CHUNK))
+                    .for_each(|(values, others)| {
+                        for (value, &o) in values.iter_mut().zip(others) {
+                            *value -= coefficient * o;
+                        }
+                    });
             }
         }
         let rest = dot(&column, &column).sqrt();
@@ -544,12 +549,15 @@ fn concat(left: &Mat<f64>, right: &Mat<f64>) -> Mat<f64> {
     })
 }
 
-/// `x . y` summed in [`DOT_CHUNK`] row chunks, the chunks in row order.
+/// `x . y` summed in [`DOT_CHUNK`] row chunks, the chunks in row order (the chunks'
+/// sums on the current rayon pool: the same bits on any thread count).
 fn dot(x: &[f64], y: &[f64]) -> f64 {
-    x.chunks(DOT_CHUNK)
-        .zip(y.chunks(DOT_CHUNK))
+    let sums: Vec<f64> = x
+        .par_chunks(DOT_CHUNK)
+        .zip(y.par_chunks(DOT_CHUNK))
         .map(|(a, b)| a.iter().zip(b).map(|(p, q)| p * q).sum::<f64>())
-        .sum()
+        .collect();
+    sums.into_iter().sum()
 }
 
 /// `1` if the largest absolute value (the first on ties) is positive, else `-1`.

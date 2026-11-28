@@ -85,6 +85,8 @@ mod scrublet_threshold;
 mod sink;
 mod statistics;
 mod umap;
+mod umap_power;
+mod umap_sgd;
 mod umap_spectral;
 
 pub use block_stream::BlockStream;

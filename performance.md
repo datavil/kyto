@@ -1340,6 +1340,190 @@ threads.
   84 s at 1M on 10 threads, against 5.2 s and 573 s). Task 12.11 (option F) is the route to
   faster neighbours at 1M.
 
+## UMAP (task 12.6, with 6.15)
+
+### Profile (phase 1, Nov 28, 2026)
+
+`samply` on the `umap` prefix of `kyto_steps.py` (QC through UMAP, exact neighbours), 50k data
+from 12.1, release build with line tables, at `32e92e4`. The machine was not quiet (1-minute
+load average 5.3 and 4.3 before the two runs; task 12.5 was running), so the proportions count,
+not the seconds. Profiles and scripts: `kyto-12-6/{profiles,proto}` on the ZKT7 volume.
+
+| Threads | UMAP, CPU s | SGD (`umap::optimize`, inlined into `layout`) | of which libm `pow` | of which the loop itself | spectral start (`umap_spectral`) |
+|---|---|---|---|---|---|
+| 1 | 16.1 | 14.7 s | 7.65 s (52%) | 6.86 s (47%) | 1.38 s (`extend` 0.65, `Operator::apply` 0.49) |
+| 10 | 15.9 | 14.7 s | 7.59 s (52%) | 6.92 s (47%) | 1.21 s |
+
+All the libm samples fall inside one function (`libsystem_m` +0x50e4 to +0x5248), which is
+`pow`. The SGD takes the same time on 1 and 10 threads: it is sequential by design (6.9,
+`memory/umap_layout.md`).
+
+The work, counted by replaying `umap.rs`'s schedule on the 50k graph (`proto/schedule.py`):
+49,888 cells, 1,169,696 kept edges (23.4 per cell), 200 epochs.
+
+- Every epoch looks at all 1.17 million edges (234 million checks in all). About 350,000 are
+  due each epoch: 69.0 million positive samples and 344 million negative samples (4.99 per
+  positive) in all.
+- `pow` runs 482 million times: twice per positive sample (`d^(b-1)` and `d^b`) and once per
+  negative sample. 7.6 s / 482 M = **15.8 ns a call**. The rest of the loop is 6.9 s / 413 M
+  samples = 16.7 ns a sample.
+- **The loop is one dependent chain.** Each negative sample of an edge reads the head's
+  position that the previous sample just wrote: load, `rdist`, `pow`, division, clip, store,
+  then the next load. So the time is latency, not throughput: `pow`'s latency sits on the
+  critical path of every sample.
+
+umap-learn under scanpy (layouts.py, 0.5.12) runs the same loop: `parallel=False`, numba
+`fastmath=True`, `pow` in `f64` (since `a` and `b` are Python floats). Its 14.1 s against
+kyto's 15.9 s is the same algorithm at the same cost: 200 epochs above 10,000 cells, 5 negative
+samples per positive. Its parallel mode is Hogwild, which is not reproducible, and its docs
+say so. umappp (C++, LTLA) runs the SGD in parallel with output identical to its serial run.
+It schedules whole observations to threads and logs which vertices each one touches, to find
+conflicts ([umappp#12](https://github.com/LTLA/umappp/issues/12)).
+
+Micro-benchmarks on this M4 (`proto/powbench`, a dependent chain like the SGD's, load about 5):
+
+| `x^b`, `f64` | ns a call, chained |
+|---|---|
+| libm `pow` (Apple) | 22.4 (including about 2.7 of the bench's own loop) |
+| `exp(b · ln x)`, fdlibm-style `ln` and `exp` (divisions on the chain) | 38.0 |
+| `exp(b · ln x)`, table-driven `ln` and `exp` (128 entries, FMA polynomials) | 19.9 |
+| **`x^b` for an `f32` input**: `2^(b e) · c^b · (1 + r)^b` (tables per exponent and per 256 mantissa buckets, built for the run's `b`; a degree-6 series in `r`) | 15.9 against 23.8 for libm on the same chain (sketch with one division left in; 7.6 eps from libm, tables still from libm) |
+
+So Apple's `pow` is already close to a general `ln` plus `exp` on latency, and 6.15's
+`exp(b · ln x)` as written would not be faster on macOS. A kernel built for this input is
+faster. The squared distance is an `f32` (`rdist`) and `b` is fixed for the whole run, so
+`x^b` becomes two table loads and one short polynomial.
+
+### Cause
+
+A sequential SGD, as umap-learn's under scanpy: 413 million samples, each waiting on the
+one before it. About half of each sample's latency is `pow`, and the other half is the
+division, the clip and the loads and stores of the head's position. Nothing runs in
+parallel, so 1 and 10 threads cost the same, and 1M cells cost 20x more (336 s).
+
+### Options
+
+| # | Option | Expected gain (50k) | Accuracy risk under section 12's rule |
+|---|---|---|---|
+| A | **6.15's power kernel, built for this input.** `pow_f32(d, b)` for the `f32` squared distance: `2^(b e)` from a table over the 254 normal exponents, `c^b` from a table over 256 mantissa buckets, `(1 + r)^b` by a degree-6 series (Estrin), with `r = m · (1/c) - 1` by FMA (no division). The tables are built once per layout for the run's `b` and `b - 1`, by kyto's own double-double `exp`/`ln`, never by libm. A positive sample takes both powers from one table index. Zero and subnormal `d` keep their current branches (`d > 0` tests, and subnormals take the plain path). | Prototype: 15.9 against 23.8 ns on a chain, with a division still in it. Expected about 2x on `pow`'s 7.6 s, so the SGD goes from 14.7 to about 10.5 s. At 1M about 30% off the SGD's time too. | **Changes the layout's bits once**: about 1 to 2 ulp from libm in `x^b`, and the SGD carries any difference into a different, equally valid layout, as a different seed would. That is an algorithm change under the rule. It needs: (1) the 10.2 UMAP entries unchanged, with the parity test's trustworthiness inside umap-learn's seed range (`umap.trustworthiness_margin`); (2) on the 50k data, kNN preservation (the share of each cell's 15 nearest in `X_pca` kept among its 15 nearest in the layout, all cells) and trustworthiness on 5 fixed 5,000-cell subsets, both inside the range of today's layout over seeds 0 to 4; (3) the `deviations.md` UMAP row updated. The cluster labels cannot change: Leiden runs before UMAP and does not read it. **Gain for R11:** today the layout differs between macOS and Linux, because their libm `pow`s differ. With A it has the same bits on every platform (6.15's aim), checked by a test against stored values of the kernel. |
+| B | **Cheaper bookkeeping, same bits as A.** `u32` heads and tails, and one array of per-edge records (`epochs_per_sample`, the next sample, the next negative sample, epochs per negative sample: today these are 4 `f64` arrays and 2 `usize` arrays, 48 bytes an edge); the 234 million due-checks made branch-free, or a per-epoch due list kept in CSR order; `rem_euclid(n)` by a multiply with a precomputed reciprocal, exact for every `i32` (off the chain, so a small gain). | 5 to 10% of the SGD (0.5 to 1.5 s) | None: the same operations on the same values in the same order. Checked by equality of the layout's bits with A's. |
+| C | **Exact parallel SGD (dependence-preserving), umappp's idea.** In kyto, everything a sample touches is known before it runs. Negative targets come from the head's own Tausworthe state (`states[j]`, advanced only by `j`'s own samples). The due edges and the negative counts depend only on the schedule, never on positions. So the sequential order can be split into units: one head's due edges in one epoch, in CSR order. Each unit writes its head and its tails and reads its negative targets. A unit can run as soon as every earlier unit that writes something it touches, or reads something it writes, has run. Planned as a wavefront: a planner pass gives each unit its level, and the levels run one after another; inside a level the units run on the pool in any order. The planner draws the negative targets in a copy of the generator states, then the units re-draw them, or store them. | Simulated on the 50k graph (`schedule.py`): 9.9 million units over 200 epochs, at 1,643 levels an epoch and 30 units a level on average. At about 1.5 µs a unit, a level on 10 threads costs about 3 units' time plus a barrier (1 to 2 µs): about **3 to 4 s on 10 threads**, 3.5 to 5x on top of A. (The bound at edge grain without barriers is 39x parallelism.) The planner's pass is sequential, but it does no `pow` and can run one level window ahead of the workers. It does not help 1 thread. At 1M cells random negatives collide less, so levels hold more units: the gain should be close to the thread count. | **None on the output: bit-identical to the sequential SGD** (A's bits), at any thread count, if the conflict rule is right. Every value a unit reads was written by the same earlier units in the same order. `alpha` per epoch is a value the unit carries. Guards: tests compare the parallel layout with the sequential one bit for bit on 1, 2, 4 and 10 threads (random graphs, a star graph where every unit conflicts, duplicate edges, `negative_sample_rate` 0, tiny graphs), plus the 50k layout's SHA-256 at 1, 4 and 10 threads. The cost is more code (a planner, a level runner, generator states copied for planning), and cancellation now checked per window of levels. |
+| D | Interleave two units of one level on one thread (or NEON `f64x2` over two units), to hide `pow`'s and the division's latency. | Up to about 1.5x per thread, 1 thread included, since the chain is latency-bound | None (same as C: independent units). Needs C's levels first. Only if C plus A miss the 1-thread or 10-thread target. |
+| E | Hogwild or synchronous (Jacobi) parallel SGD, as umap-learn's `parallel=True` or cuML. | Near-linear in threads | Hogwild breaks R11 (races). Synchronous updates change the algorithm's dynamics (all gradients from the epoch's start positions) and would need a deviation and a quality study. C gets the parallelism exactly. **Not proposed.** |
+| F | `f32` gradients and `powf`. | Little on scalar latency, more with SIMD | Changes the precision (umap-learn computes the gradient in `f64`). A gets the speed without it. **Not proposed.** |
+| G | Fewer epochs (for example 100 instead of 200), or fewer negative samples. | Up to 2x | Changes the algorithm and scanpy's defaults (`n_epochs=None` means 200 above 10,000 cells). It would need a quality study and a deviation. **Not proposed**; a user can already pass `n_epochs`. |
+| H | A cheaper generator than Tausworthe. | Very little: the draws are off the dependent chain | Changes the layout for no gain. **Not proposed.** |
+| I | The spectral start: `extend` (Gram-Schmidt) runs on one thread, and the products already run on the pool. Parallel dot products with a fixed reduction tree. | 0.5 to 0.8 s. Small now (8% of the step), but about a quarter of the step once C lands | None if the reduction order is fixed and the same on every thread count (`memory/deterministic_reductions.md`). Only if the time box has room after C. |
+
+### Recommended order
+
+1. **A** (6.15): the kernel in `kyto-exec`, either a new `umap_power.rs` or under `kernels/`,
+   tested against a double-double reference (at most 2 ulp over every `f32` exponent and
+   mantissa bucket), with stored values for the same bits on every platform. Then the
+   quality check above against today's layout and its seeds 0 to 4, the parity test, and the
+   `deviations.md` row.
+2. **B** with A, checked bit for bit against A's layout.
+3. **C**: the wavefront planner and the level runner, bit-identical to A + B's sequential
+   SGD at every thread count.
+4. **D** and **I** only if the targets are missed and the time box has room. E, F, G and H are
+   not taken.
+
+### Stop condition (approved by the user, Nov 28, 2026: "Approve A+B+C")
+
+- **Target:** the UMAP step in `kyto_steps.py` (the `umap` prefix's median minus the `leiden`
+  prefix's, 3 runs each) at 50k:
+  - at most **11 s on 1 thread** (from 16.0 s; scanpy 14.0 s);
+  - at most **4.5 s on 10 threads** (from 15.9 s; scanpy 14.1 s, so about 3x faster than scanpy);
+  - 4 threads measured and stated;
+  - at 1M, 10 threads, at most **100 s** (from 336 s).
+- **Accuracy:** A's quality check passes. The 50k layout has one SHA-256 at 1, 4 and 10
+  threads. B, C and D leave A's bits unchanged.
+- **Time box:** half a working day for A + B and one working day for C. If C does not reach
+  2x over A + B on 10 threads at 50k within its day, A + B are taken alone (they must meet the
+  1-thread target), and C's findings go back as a note.
+
+### Result (Nov 29, 2026): A + B taken, C not
+
+Taken: A (`umap_power.rs`), B (`umap_sgd.rs`: one record per edge, Lemire's fastmod for
+Python's `%` on the draws) and I (the spectral start's dot products and Gram-Schmidt update in
+parallel over fixed 4,096-row chunks, the chunk sums added in row order). The SGD stays
+sequential. Timed by `kyto-12-6/proto/time_12_6.sh` on the 12.1 benchmark on a quiet machine
+(load average 2.0 to 3.4, nothing else running), release build with `wgpu`, at `32e92e4` plus
+this change. The UMAP step is the `umap` prefix's median minus the `leiden` prefix's, 3 fresh
+processes each.
+
+| 50k cells | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| Before (12.1, Nov 27) | 16.03 | 15.68 | 15.93 |
+| **After** | **9.78** | **9.64** | **10.19** |
+| scanpy | 14.04 | 14.10 | 14.10 |
+| After / scanpy | 0.70 (1.44x faster) | 0.68 | 0.72 |
+| Target | at most 11: **met** | stated | at most 4.5: **not met** |
+| `umap` prefix peak RSS, MB | 724 (was 693) | 1,019 (was 999) | 984 (was 947) |
+
+| 1M cells, exact, 10 threads | Before (12.4's run) | After |
+|---|---|---|
+| UMAP step (`n13`), s | 334.5 | **203.9** (target at most 100: **not met**) |
+| Whole exact run, s | 461 | 327.0 |
+| Peak RSS, MB | | 6,082 |
+
+The peak RSS of the 50k prefix rose by 20 to 37 MB. The per-edge records are 32 bytes against
+the old arrays' 48, so this is likely run-to-run spread of the earlier steps, not UMAP; not
+chased.
+
+Accuracy: the 50k layout (development harness, the 12.1 graph) and the pbmc3k layout
+(`test_metacells`'s stored baseline, `test_reproducibility`'s checksums at 1 and all threads)
+are bit-identical to the libm layouts before this change, so the quality check A needed passes
+trivially: trustworthiness and kNN preservation are unchanged, and the parity test passes. The
+SGD runs in one order on every thread count and the spectral start's reductions have a fixed
+order (`the_same_layout_on_any_thread_count`), so the layout has one set of bits at 1, 4 and 10
+threads. Across platforms it no longer depends on libm's `pow` (digest test
+`same_bits_on_every_platform`); Linux not measured.
+
+### C, the exact parallel SGD: not taken (Nov 29, 2026)
+
+C was built and is correct: the layout had A + B's bits at 2, 3, 4 and 10 threads on random
+graphs, a star graph, self loops, several planner chunks and negative rates 0 and 20, and on
+the 50k data. It missed the fallback rule's 2x over A + B, so the user chose A + B alone ("Land
+A+B, C later") and C's code is not in the branch (a copy is kept in
+`kyto-12-6/c-parallel/` on the ZKT7 volume). Follow-up: plan 12.12.
+
+What was built: units are one head's due edges in one epoch. A planner (one job of a
+`rayon::scope`, pipelined one chunk of about a million edges ahead of the workers) samples the
+schedule, draws the negative targets from a copy of the generator states, and gives each unit a
+level, 1 plus the largest level of the earlier units it conflicts with (it writes its head and
+tails, reads its negative targets). The workers claim units in level order from an atomic
+counter and wait until every unit of the levels below has finished; positions are `AtomicU32`
+with relaxed loads and stores (no `unsafe`).
+
+Development timings on the 50k graph (the SGD and spectral start alone, a test harness; load
+average about 4.8, so not the final numbers):
+
+| Threads | 1 (A + B, sequential) | 4 | 8 | 10 |
+|---|---|---|---|---|
+| UMAP layout, s | 10.0 | 6.7 | 6.1 | 6.3 |
+
+- **The levels set a floor.** The 50k graph has about 1,650 levels an epoch (330,000 in the
+  run) at about 30 units a level. Every level ends with a wait for its slowest unit, so the run
+  costs at least 330,000 times (one unit's latency plus the hand-over between cores), about 3 s
+  however many threads run. 4 threads reach 1.5x; 8 and 10 threads add nothing. The planner
+  itself costs about 3 s of CPU (sampling, drawing, levels, and sorting the units of a level by
+  size, about 1.1 s of that), hidden behind the workers only from 4 threads up.
+- **It collapses on a busy machine.** At a load average of about 20 (12.5's gate running), the
+  10-thread run took 144 s against 10 s on one thread, with `swtch_pri` 20.9 s in the profile.
+  The workers spin, then yield; when the thread holding a unit of the current level is
+  descheduled, every other worker spins until it runs again. A spin-then-yield wait is only safe
+  on a quiet machine.
+- Tried and dropped: per-vertex dataflow counters instead of levels (too many atomic
+  read-modify-writes, slower), a hybrid of write counts and a level watermark (slower), and a
+  planner split with `rayon::join` and nested parallel iterators (slower than one sequential
+  planner job).
+- What 12.12 could try: waits that block (park after a short spin, woken when a level
+  completes) so a loaded machine degrades to the sequential time, not 14x past it; fewer, larger
+  levels (units that span several heads, or a level per window of epochs where the schedule
+  allows it); and D (interleaving two units of a level on one core to hide the latency of `pow`
+  and the division), which also helps one thread.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

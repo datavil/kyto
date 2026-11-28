@@ -11,15 +11,17 @@
 //! - start from the spectral layout (`umap_spectral.rs`) scaled so its largest
 //!   absolute value is 10, plus normal noise of scale 1e-4, or from uniform positions
 //!   in `[-10, 10)`; then scale each dimension to `[0, 10]` (`float32`);
-//! - run umap's SGD (`optimize_layout_euclidean` with `move_other`, as scanpy calls it
-//!   with `parallel=False`): epoch by epoch, edge by edge in CSR order, the attraction
-//!   moving both ends and the negative samples moving the head, gradients in `f64`
-//!   clipped to 4, positions in `float32`, the learning rate falling linearly.
+//! - run umap's SGD (`umap_sgd.rs`: `optimize_layout_euclidean` with `move_other`, as
+//!   scanpy calls it with `parallel=False`): epoch by epoch, edge by edge in CSR order,
+//!   the attraction moving both ends and the negative samples moving the head,
+//!   gradients in `f64` clipped to 4, positions in `float32`, the learning rate falling
+//!   linearly; the powers of the distance from kyto's own kernel (`umap_power.rs`).
 //!
-//! The SGD is sequential (as umap-learn's with a seed), so the layout is the same on
-//! any thread count (R11). Negative samples draw from umap's Tausworthe generator
-//! (`tau_rand_int`), one state per vertex seeded from kyto's seed (SplitMix64), not
-//! from numpy's `RandomState`: kyto's layout is not umap's bit for bit (deviations.md).
+//! The SGD's order is sequential (as umap-learn's with a seed), so the layout has the
+//! same bits on any thread count and platform (R11).
+//! Negative samples draw from umap's Tausworthe generator (`tau_rand_int`), one state
+//! per vertex seeded from kyto's seed (SplitMix64), not from numpy's `RandomState`:
+//! kyto's layout is not umap's bit for bit (deviations.md).
 //! Does not: densMAP, other output metrics, `init_pos` from an embedding or PAGA.
 
 use std::sync::Arc;
@@ -29,6 +31,8 @@ use kyto_plan::{Metric, UMAP_MAX_COMPONENTS, Umap, UmapInit};
 
 use crate::connectivities::ConnectivityGraph;
 use crate::run_control::RunControl;
+use crate::umap_power::Powers;
+use crate::umap_sgd::{Curve, Edge, Schedule, optimize_sequential};
 use crate::umap_spectral::{Draws, spectral_layout};
 
 /// scanpy's epochs up to this many cells (500), and 200 above.
@@ -140,21 +144,20 @@ pub(crate) fn layout(
     let keep = kept_edges(graph.weights(), n_epochs, default_epochs);
     let mut embedding = initial_layout(graph, &keep, dim, data, params)?;
     normalize(&mut embedding, n, dim);
-    let edges = Edges::new(graph, &keep, n_epochs);
-    optimize(
+    let mut schedule = schedule(graph, &keep, n_epochs, params);
+    let curve = Curve {
+        dim,
+        a,
+        b,
+        gamma: params.gamma,
+        powers: Powers::new(b),
+    };
+    optimize_sequential(
         &mut embedding,
-        &edges,
-        &Sgd {
-            n,
-            dim,
-            n_epochs,
-            a,
-            b,
-            gamma: params.gamma,
-            initial_alpha: params.alpha,
-            negative_sample_rate: params.negative_sample_rate,
-            seed: params.seed,
-        },
+        &mut schedule,
+        &curve,
+        n_epochs,
+        params.alpha,
         control,
     )?;
     Ok(UmapLayout {
@@ -366,187 +369,38 @@ fn normalize(embedding: &mut [f32], n: usize, dim: usize) {
     }
 }
 
-/// The kept edges in CSR order and their sampling schedule.
-struct Edges {
-    head: Vec<usize>,
-    tail: Vec<usize>,
-    epochs_per_sample: Vec<f64>,
-}
-
-impl Edges {
-    /// umap's `make_epochs_per_sample(weights, n_epochs)`: `n_epochs / n_samples` with
-    /// `n_samples = n_epochs * (w / w_max)` in `float32`, -1 where it is 0.
-    fn new(graph: &ConnectivityGraph, keep: &[bool], n_epochs: usize) -> Self {
-        let mut head = Vec::new();
-        let mut tail = Vec::new();
-        let mut weights = Vec::new();
-        for row in 0..graph.n_cells() {
-            let start = graph.indptr()[row] as usize;
-            let end = graph.indptr()[row + 1] as usize;
-            for edge in (start..end).filter(|&edge| keep[edge]) {
-                head.push(row);
-                tail.push(graph.indices()[edge] as usize);
-                weights.push(graph.weights()[edge]);
-            }
+/// umap's `make_epochs_per_sample(weights, n_epochs)` on the kept edges, in CSR order
+/// by head: `n_epochs / n_samples` with `n_samples = n_epochs * (w / w_max)` in
+/// `float32`, -1 where it is 0.
+fn schedule(graph: &ConnectivityGraph, keep: &[bool], n_epochs: usize, params: &Umap) -> Schedule {
+    let mut offsets = Vec::with_capacity(graph.n_cells() + 1);
+    let mut tails = Vec::new();
+    let mut weights = Vec::new();
+    offsets.push(0);
+    for row in 0..graph.n_cells() {
+        let start = graph.indptr()[row] as usize;
+        let end = graph.indptr()[row + 1] as usize;
+        for edge in (start..end).filter(|&edge| keep[edge]) {
+            tails.push(graph.indices()[edge]);
+            weights.push(graph.weights()[edge]);
         }
-        let largest = weights.iter().copied().fold(0.0_f32, f32::max);
-        let epochs_per_sample = weights
-            .iter()
-            .map(|&weight| {
-                let samples = n_epochs as f32 * (weight / largest);
-                if samples > 0.0 {
-                    n_epochs as f64 / f64::from(samples)
-                } else {
-                    -1.0
-                }
-            })
-            .collect();
-        Self {
-            head,
-            tail,
-            epochs_per_sample,
-        }
+        offsets.push(tails.len());
     }
-}
-
-/// The SGD's constants.
-struct Sgd {
-    n: usize,
-    dim: usize,
-    n_epochs: usize,
-    a: f64,
-    b: f64,
-    gamma: f64,
-    initial_alpha: f64,
-    negative_sample_rate: u64,
-    seed: u64,
-}
-
-/// umap's `clip`: the gradient bounded to `[-4, 4]`.
-fn clip(value: f64) -> f64 {
-    value.clamp(-4.0, 4.0)
-}
-
-/// umap's `rdist`: the squared distance in `float32`.
-fn rdist(embedding: &[f32], j: usize, k: usize, dim: usize) -> f32 {
-    let mut result = 0.0_f32;
-    for axis in 0..dim {
-        let difference = embedding[j * dim + axis] - embedding[k * dim + axis];
-        result += difference * difference;
-    }
-    result
-}
-
-/// umap's `tau_rand_int` on a vertex's three states (Tausworthe, 32-bit states held in
-/// `i64` as umap holds them; the result truncated to `int32`, umap's signature).
-fn tau_rand_int(state: &mut [i64; 3]) -> i64 {
-    state[0] = (((state[0] & 4_294_967_294) << 12) & 0xFFFF_FFFF)
-        ^ ((((state[0] << 13) & 0xFFFF_FFFF) ^ state[0]) >> 19);
-    state[1] = (((state[1] & 4_294_967_288) << 4) & 0xFFFF_FFFF)
-        ^ ((((state[1] << 2) & 0xFFFF_FFFF) ^ state[1]) >> 25);
-    state[2] = (((state[2] & 4_294_967_280) << 17) & 0xFFFF_FFFF)
-        ^ ((((state[2] << 3) & 0xFFFF_FFFF) ^ state[2]) >> 11);
-    i64::from((state[0] ^ state[1] ^ state[2]) as i32)
-}
-
-/// The generator states of every vertex: 32-bit values from the seed, each above the
-/// Tausworthe minimum of its component (2, 8, 16).
-fn vertex_states(n: usize, seed: u64) -> Vec<[i64; 3]> {
-    let mut draws = Draws::new(seed, 0x5441_5553);
-    (0..n)
-        .map(|_| {
-            let mut state = [0_i64; 3];
-            for (value, minimum) in state.iter_mut().zip([2_i64, 8, 16]) {
-                *value = i64::from((draws.next_u64() >> 32) as u32) | minimum;
-            }
-            state
-        })
-        .collect()
-}
-
-/// umap's `optimize_layout_euclidean(move_other=True, parallel=False)`.
-fn optimize(
-    embedding: &mut [f32],
-    edges: &Edges,
-    sgd: &Sgd,
-    control: &RunControl,
-) -> Result<(), KytoError> {
-    let Sgd {
-        n,
-        dim,
-        n_epochs,
-        a,
-        b,
-        gamma,
-        initial_alpha,
-        negative_sample_rate,
-        seed,
-    } = *sgd;
-    let mut states = vertex_states(n, seed);
-    let epochs_per_negative_sample: Vec<f64> = edges
-        .epochs_per_sample
+    let largest = weights.iter().copied().fold(0.0_f32, f32::max);
+    let edges = tails
         .iter()
-        .map(|&value| value / negative_sample_rate as f64)
-        .collect();
-    let mut next_negative = epochs_per_negative_sample.clone();
-    let mut next_sample = edges.epochs_per_sample.clone();
-    let n_vertices = n as i64;
-    let mut alpha = initial_alpha;
-    for epoch in 0..n_epochs {
-        control.check()?;
-        let current_epoch = epoch as f64;
-        for edge in 0..edges.head.len() {
-            if next_sample[edge] > current_epoch {
-                continue;
-            }
-            let j = edges.head[edge];
-            let k = edges.tail[edge];
-            let dist_squared = f64::from(rdist(embedding, j, k, dim));
-            let grad_coeff = if dist_squared > 0.0 {
-                -2.0 * a * b * dist_squared.powf(b - 1.0) / (a * dist_squared.powf(b) + 1.0)
+        .zip(&weights)
+        .map(|(&tail, &weight)| {
+            let samples = n_epochs as f32 * (weight / largest);
+            let epochs_per_sample = if samples > 0.0 {
+                n_epochs as f64 / f64::from(samples)
             } else {
-                0.0
+                -1.0
             };
-            for axis in 0..dim {
-                let difference = embedding[j * dim + axis] - embedding[k * dim + axis];
-                let grad = clip(grad_coeff * f64::from(difference));
-                embedding[j * dim + axis] =
-                    (f64::from(embedding[j * dim + axis]) + grad * alpha) as f32;
-                embedding[k * dim + axis] =
-                    (f64::from(embedding[k * dim + axis]) - grad * alpha) as f32;
-            }
-            next_sample[edge] += edges.epochs_per_sample[edge];
-            if negative_sample_rate == 0 {
-                continue;
-            }
-            // umap truncates toward zero; a negative count samples nothing.
-            let count =
-                ((current_epoch - next_negative[edge]) / epochs_per_negative_sample[edge]) as i64;
-            for _ in 0..count.max(0) {
-                // numba's `%` on a signed int is Python's: never negative.
-                let k = tau_rand_int(&mut states[j]).rem_euclid(n_vertices) as usize;
-                let dist_squared = f64::from(rdist(embedding, j, k, dim));
-                let grad_coeff = if dist_squared > 0.0 {
-                    2.0 * gamma * b / ((0.001 + dist_squared) * (a * dist_squared.powf(b) + 1.0))
-                } else if j == k {
-                    continue;
-                } else {
-                    0.0
-                };
-                if grad_coeff > 0.0 {
-                    for axis in 0..dim {
-                        let difference = embedding[j * dim + axis] - embedding[k * dim + axis];
-                        let grad = clip(grad_coeff * f64::from(difference));
-                        embedding[j * dim + axis] =
-                            (f64::from(embedding[j * dim + axis]) + grad * alpha) as f32;
-                    }
-                }
-            }
-            next_negative[edge] += count as f64 * epochs_per_negative_sample[edge];
-        }
-        alpha = initial_alpha * (1.0 - current_epoch / n_epochs as f64);
-    }
-    Ok(())
+            Edge::new(tail, epochs_per_sample, params.negative_sample_rate)
+        })
+        .collect();
+    Schedule::new(offsets, edges, params.negative_sample_rate, params.seed)
 }
 
 #[cfg(test)]
@@ -575,22 +429,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn tau_rand_int_matches_umap() {
-        // umap.utils.tau_rand_int on np.array([12345, 67890, 13579]), five draws.
-        let mut state = [12_345_i64, 67_890, 13_579];
-        let draws: Vec<i64> = (0..5).map(|_| tau_rand_int(&mut state)).collect();
-        assert_eq!(draws, TAU_REFERENCE);
-    }
-
-    const TAU_REFERENCE: [i64; 5] = [
-        1_762_857_971,
-        962_756_195,
-        1_349_868_690,
-        -1_122_795_377,
-        -1_413_367_045,
-    ];
 
     #[test]
     fn kept_edges_compare_in_float32() {

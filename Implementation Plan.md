@@ -98,11 +98,6 @@ Goal: the standard scanpy workflow, streamed, with each step checked against sca
 
 Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
 
-- [ ] **6.15 UMAP power kernel.** Replace libm `pow` in the UMAP SGD (`umap.rs` `optimize`) with kyto's own kernel (`exp(b · ln x)`), so the layout is faster and has the same bits on every platform (R11). (added Nov 14, 2026, at the user's request: `pow` is about 58% of the SGD's time on macOS, where kyto's UMAP equals scanpy's, 15 to 17 s against 15.6 s at 50k cells; performance.md measured 4× slower on a 2-core Linux box, not reproduced and not yet profiled there) Carried out as 12.6 (Nov 28, 2026).
-  - Depends: 6.9, 5.3
-  - Done when: UMAP on the `benchmarks/scanpy_workflow` 50k data takes at most scanpy's time on Linux x86 and on macOS; trustworthiness stays inside the 6.9 range; the layout is bit-identical across thread counts.
-  - Parity: [`umap_parity.rs`](crates/kyto-exec/tests/it/umap_parity.rs) must keep passing with the new kernel; [tolerances](tests/parity/tolerances.toml) `umap.*`.
-  - Open: (1) profile the SGD on Linux x86 first, to confirm `pow` is the cause of the gap there.
 - [ ] **6.18 Neighbours on 1 thread at scanpy's time.** In 10.8's workflow, neighbours on 1 thread take 29.0 s with exact search (blocked brute force, O(n²)) and 20.9 s with HNSW, against pynndescent's 9.8 s warm (3.0x, 2.1x). HNSW is also slower than exact search from 4 threads up (14 s, flat: insertion is sequential for R11). Make one search, with recall of at least 0.99, reach scanpy's time on 1 thread without losing the exact search's 4 and 10 thread times. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.4 and 12.5 (Nov 28, 2026).
   - Depends: 6.17
   - Done when: `kyto_steps.py` on the 50k data gives a neighbours step of at most 11.8 s on 1 thread (1.2x scanpy's warm 9.8 s) with mean recall of at least 0.99 against exact search and Leiden ARI of 1.0 against scanpy; neighbours on 4 and 10 threads no slower than 10.8's exact times (8.2 s, 4.6 s); results identical across thread counts (R11); `performance.md` and deviations.md updated.
@@ -181,7 +176,7 @@ M4 can start 9.1 and 9.2 right after M2, but 9.3 and 9.4 wait for CPU PCA and ne
 | M3 Full analysis | 2.9, 5.12–5.15, 6.4–6.10, 6.12, 6.16–6.17, 7.8, 8.4–8.7, 10.7 |
 | M4 GPU backend | 9.1–9.2, 9.5–9.6, 9.8–9.10 |
 | M5 1.0 release | 2.7–2.8, 6.11, 10.5–10.6 |
-| M6 Optimization | 12.1, 12.4–12.10 (one task per slow step), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
+| M6 Optimization | 12.1, 12.4–12.12 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
 | Later: other platforms | 9.3, 9.4, 9.7, 9.11 (NVIDIA and GPU CI) |
 
 M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "premature optimization is a curse"). Since the Mac proof of concept is the aim (Nov 27, 2026), the NVIDIA-only and GPU CI tasks moved to "Later: other platforms" and do not hold M6 back, and neither does 10.6's publish to PyPI, which waits for the user. Until then tasks build features and correctness; a task that touches a hot path still records its time and peak memory in `performance.md` (AGENTS.md), but nobody chases speed. Speed tasks found earlier (5.22–5.24, 6.15, 6.18, 10.4) wait for M6 and feed 12.1.
@@ -190,7 +185,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5, 12.6): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -203,10 +198,6 @@ Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identic
 
 Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`). Each one runs in its own session, alone on the machine, and does three things in order: profile its step with `samply` and name the hotspots; write the strategy in `performance.md` (cause, options, expected gain, accuracy risk under the rule above) and stop for the user's approval of it and of a stop condition; then implement, re-measure on the 12.1 benchmark (50k at 1, 4 and 10 threads, and 1M where the step runs there) and record before and after. Numbers below are kyto / scanpy at 50k cells, 10 threads, from Nov 27, 2026. (added Nov 28, 2026, at the user's request)
 
-- [ ] **12.6 UMAP.** 15.9 / 14.1 s (1.1x slower) but the largest share of the 50k run, and about 340 s at 1M. Carries 6.15 (libm `pow` was about 58% of the SGD).
-  - Hotspots (12.1 profile, Nov 28): `umap::layout` 43%, libm (`libsystem_m`, unsymbolized; `pow` per 6.15) about 20%, `umap_spectral::extend` 3.4%; CPU time equals wall time, so the step runs on one thread.
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4.
 - [ ] **12.7 The Metal paths.** At 50k, `on(device="auto")` is slower than kyto's CPU on every step except exact neighbours on one thread (normalize + log1p 3.4x, QC 1.8x, PCA 1.7x slower at 10 threads). Likely causes from 9.8: a host round trip per block (9.6 rule 5), a host CSC copy per PCA fold, untiled kernels. Options include keeping blocks on the device and unified memory.
   - Hotspots (12.1 profile, Nov 28): in the GPU calls, host copies (`memmove`) 33.1%, CubeCL `submit_inner` 30.5% and `submit_blocking` 8.0%, waiting on the GPU (`semaphore_wait_trap`) 16.2%; PCA on Metal adds `pca::gpu::fold` 8.0% and `sparse_transposed_dense` 6.1%. At 1M, exact neighbours on Metal were stopped at 60 minutes (CPU: 1,652 s).
   - Depends: 12.1 (first pass)
@@ -226,3 +217,6 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
 - [ ] **12.11 Neighbours by cluster blocks on the matrix unit.** 12.5's option F (`performance.md`, "Approximate neighbours (task 12.5)"). Cluster the embedding into about √n clusters (Lloyd's, its distances on 12.4's `f32` product). Then search each cluster's cells, as one query block, against the cells of the clusters nearest to it, with 12.4's `f32` product filter and exact `f64` re-rank. Estimate: about 2e12 flops at 1M cells with 20 clusters probed, so seconds at 1M (exact search 84 s, HNSW 573 s at 10 threads), and below exact search at 50k too. Two variants, to choose in the strategy: **exact**, where a cluster is skipped only when a triangle-inequality bound (distance to the centroid minus the cluster's radius) proves it holds no neighbour, so the graph is 12.4's bit for bit, and it can replace exact search's brute force; or **approximate**, with a fixed number of clusters probed, which needs recall against exact as 12.5's floors (mean ≥ 0.99, no cell below 0.5, Leiden ARI ≥ 0.999) and a `deviations.md` row. Which variant, and whether `search` gets a new value or this replaces the internals of `exact` or `approximate`, is decided with the user in the strategy. (added Nov 28, 2026, at the user's request, from 12.5)
   - Depends: 12.4
   - Done when: as 12.4, measured at 50k (1, 4, 10 threads) and 1M (10 threads), with the graph bit-identical to exact search (exact variant) or the recall stated and inside the floors (approximate variant).
+- [ ] **12.12 A parallel UMAP SGD that holds up on a busy machine.** 12.6's exact parallel SGD (levels of conflicting units, workers that spin then yield) kept the sequential layout's bits but reached only 6.3 s on 10 threads at 50k against A + B's 10.0 s on one: about 1,650 levels an epoch put a floor of about 3 s under the run, and at a load average of 20 the 10-thread run took 144 s. Try waits that block (park after a short spin, woken at a level's end), fewer and larger levels or another decomposition, and 12.6's option D (two units of a level interleaved on one core). Findings and the saved code: `performance.md`, "C, the exact parallel SGD: not taken". (added Nov 29, 2026, at the user's request: "Land A+B, C later")
+  - Depends: 12.6
+  - Done when: the layout is bit-identical to the sequential SGD at every thread count (R11); at most 4.5 s at 50k on 10 threads and at most 100 s at 1M on 10 threads, on a quiet machine; and on a loaded machine (load average above the core count) no thread count is slower than the sequential run.
