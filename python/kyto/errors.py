@@ -361,6 +361,7 @@ class StoreInputError(KytoError, ValueError):
     - ``KY-E123``: An export's target path already exists (sink_h5ad, task 2.7).
     - ``KY-E124``: A store holds a name or value the export format cannot hold (sink_h5ad, task 2.7).
     - ``KY-E125``: A remote store URL or one of its storage options cannot be used to open an object store (task 2.8).
+    - ``KY-E128``: The groups of an aggregate step cannot become the cells of the aggregated atlas.
 
     See `KytoError` for the parameters and attributes.
 
@@ -872,6 +873,16 @@ _REGISTRY: Final[dict[str, _Entry]] = {
         docs_url="https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e127",
         fields=(
             _Field("store", "str"),
+            _Field("problem", "str"),
+        ),
+    ),
+    "KY-E128": _Entry(
+        class_name="StoreInputError",
+        message="aggregate(by='{by}') cannot make its groups into cells: {problem}",
+        hint="change those values before aggregate (with_cells(...) to rename or recode them, filter(...) to drop their cells), or group by another column",
+        docs_url="https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e128",
+        fields=(
+            _Field("by", "str"),
             _Field("problem", "str"),
         ),
     ),

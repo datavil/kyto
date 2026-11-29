@@ -453,6 +453,18 @@ fields = [
 ]
 
 [[errors]]
+code = "KY-E128"
+variant = "AggregateGroups"
+class = "StoreInputError"
+summary = "The groups of an aggregate step cannot become the cells of the aggregated atlas."
+message = "aggregate(by='{by}') cannot make its groups into cells: {problem}"
+hint = "change those values before aggregate (with_cells(...) to rename or recode them, filter(...) to drop their cells), or group by another column"
+fields = [
+    { name = "by", type = "str", doc = "The cell column grouped by.", example = "metacells" },
+    { name = "problem", type = "str", doc = "Which group, and why it cannot be a cell.", example = "a group is named '' and a cell ID is never empty (format.md section 5.2)" },
+]
+
+[[errors]]
 code = "KY-E201"
 variant = "AmbiguousName"
 class = "ResolutionError"

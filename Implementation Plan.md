@@ -96,16 +96,12 @@ Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14,
 
 Goal: the standard scanpy workflow, streamed, with each step checked against scanpy on the 1.5 fixtures.
 
-Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
+Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17, 6.19): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
 
 - [ ] **6.18 Neighbours on 1 thread at scanpy's time.** In 10.8's workflow, neighbours on 1 thread take 29.0 s with exact search (blocked brute force, O(n²)) and 20.9 s with HNSW, against pynndescent's 9.8 s warm (3.0x, 2.1x). HNSW is also slower than exact search from 4 threads up (14 s, flat: insertion is sequential for R11). Make one search, with recall of at least 0.99, reach scanpy's time on 1 thread without losing the exact search's 4 and 10 thread times. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.4 and 12.5 (Nov 28, 2026).
   - Depends: 6.17
   - Done when: `kyto_steps.py` on the 50k data gives a neighbours step of at most 11.8 s on 1 thread (1.2x scanpy's warm 9.8 s) with mean recall of at least 0.99 against exact search and Leiden ARI of 1.0 against scanpy; neighbours on 4 and 10 threads no slower than 10.8's exact times (8.2 s, 4.6 s); results identical across thread counts (R11); `performance.md` and deviations.md updated.
   - Parity: [`neighbors_parity.rs`](crates/kyto-exec/tests/it/neighbors_parity.rs) must keep passing; [tolerances](tests/parity/tolerances.toml) `neighbors.*`.
-- [ ] **6.19 Aggregate cells by a column (pseudobulk, metacell atlas).** An `aggregate(by=<cell column>, layer=, how="sum")` step that sums a layer's counts over the cells of each group of a cell column (a `metacells` label, a cluster, a sample) into a new plan whose cells are the groups: its cell table holds the group name and its cell count, its layer the summed counts, and, from `metacells`, its embedding the centroids. `neighbors`, `leiden`, `rank_genes_groups` and the sinks then run on it as on any atlas, which covers both downstream uses 6.16 left open (pseudobulk counts, and `neighbors`/`leiden` on metacell centroids). It changes the cell axis, so it needs its own estimate and lineage rules. Opt-in like 6.16. (added Nov 27, 2026, by 6.16 on the maestro's go-ahead for the user; milestone to be placed by the user)
-  - Depends: 6.16, 7.2
-  - Done when: on pbmc3k, `metacells(...).aggregate(by="metacells")` gives per-group sums equal to scanpy's `sc.get.aggregate(adata, by=..., func="sum")` bit for bit (integer counts), with the centroid embedding carried over; `neighbors` and `leiden` run on the result; `estimate()` and `explain()` show the new cell count bound.
-  - Parity: scanpy's `get.aggregate`; tolerances in [tolerances](tests/parity/tolerances.toml) if any.
 
 ## 7. Python API (`kyto-py`, `python/kyto`)
 

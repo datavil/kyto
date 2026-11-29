@@ -634,6 +634,25 @@ PCA "counts" -> "pca" n_components=1 seed=0
 SCAN "..." (2 cells x 3 genes)
 ```
 
+### Atlas.aggregate
+
+```python
+Atlas.aggregate(by: str, *, layer: str | None = None, how: Literal['sum', 'mean'] = 'sum') -> Atlas
+```
+
+Aggregate the cells by a cell column: a new atlas whose cells are its groups.
+
+```python
+>>> atlas = scan(store).aggregate("cell_id", layer="counts")
+>>> print(atlas)
+AGGREGATE by="cell_id" "counts" how=sum (<= 2 cells x 3 genes)
+SCAN "..." (2 cells x 3 genes)
+>>> atlas.cells.names()
+['cell_id', 'n_cells']
+>>> atlas.cells.to_polars()["n_cells"].to_list()
+[1, 1]
+```
+
 ### Atlas.scrublet
 
 ```python

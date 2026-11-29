@@ -492,7 +492,7 @@ impl PartialEq for Plan {
 /// One line per node, from this node down to the scan: its name and parameters.
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (position, node) in self.nodes().enumerate() {
+        for (position, node) in self.staged_nodes().enumerate() {
             if position > 0 {
                 formatter.write_str("\n")?;
             }

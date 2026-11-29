@@ -1,0 +1,356 @@
+"""Task 6.19: ``Atlas.aggregate``, cells aggregated by a cell column.
+
+Done when:
+
+- on pbmc3k, ``metacells(...).aggregate(by="metacells")`` gives per-group sums equal to
+  scanpy's ``sc.get.aggregate(adata, by=..., func="sum")`` bit for bit (integer
+  counts), and the centroid embedding is carried over;
+- ``neighbors`` and ``leiden`` run on the result;
+- ``estimate()`` and ``explain()`` show the new bound on the cell count.
+
+Parity: scanpy's ``get.aggregate``; sums bit for bit, means within
+``aggregate.mean`` (``tests/parity/tolerances.toml``).
+"""
+
+# pandas, anndata and scanpy ship without complete type information; strict pyright
+# cannot see their types, so the unknown-type checks are relaxed in this file.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false
+# pyright: reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUnknownParameterType=false, reportMissingParameterType=false
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import pytest
+from kyto import _kyto, cell_column
+from kyto.errors import PlanError, ResolutionError, StoreInputError
+from metacells_baseline import pbmc3k_store
+from numpy.typing import NDArray
+from parity import tolerance
+
+N_METACELLS = 52
+
+
+def _dense(matrix: Any) -> NDArray[np.float64]:
+    """``matrix`` (sparse or dense) as a dense float64 array."""
+    if hasattr(matrix, "toarray"):
+        matrix = matrix.toarray()
+    return np.asarray(matrix, dtype=np.float64)
+
+
+def _dtype(matrix: Any) -> np.dtype[Any]:
+    """The dtype of a matrix AnnData holds (typed loosely by anndata)."""
+    return matrix.dtype
+
+
+@pytest.fixture(scope="module")
+def pbmc3k(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """pbmc3k as a store, converted from its 10x matrix directory."""
+    return pbmc3k_store(tmp_path_factory.mktemp("pbmc3k"))
+
+
+def _metacells(store: Path) -> _kyto.Atlas:
+    """pbmc3k normalised, log1p, a 20-component PCA and 52 metacells."""
+    return (
+        _kyto.scan(store)
+        .with_default_layer("counts")
+        .normalize_total(1e4, into="normalized")
+        .log1p(layer="normalized", into="log1p")
+        .pca(layer="log1p", into="X_pca", n_components=20, seed=0)
+        .metacells(n_metacells=N_METACELLS, seed=0)
+    )
+
+
+@pytest.fixture(scope="module")
+def grouped(pbmc3k: Path) -> Any:
+    """The metacell plan's output as AnnData (counts as ``X``, labels, centroids)."""
+    return _metacells(pbmc3k).to_anndata()
+
+
+def test_pbmc3k_sums_equal_scanpy_bit_for_bit(pbmc3k: Path, grouped: Any) -> None:
+    sc = pytest.importorskip("scanpy")
+    aggregated = _metacells(pbmc3k).aggregate(by="metacells", layer="counts")
+    result = aggregated.to_anndata()
+    reference = sc.get.aggregate(grouped, by="metacells", func="sum")
+    assert result.obs_names.tolist() == reference.obs_names.tolist()
+    assert result.n_obs <= N_METACELLS
+    np.testing.assert_array_equal(_dense(result.X), reference.layers["sum"])
+    assert _dtype(result.X) == np.float32
+    np.testing.assert_array_equal(
+        result.obs["n_cells"].to_numpy(), reference.obs["n_obs_aggregated"].to_numpy()
+    )
+    assert result.obs["n_cells"].sum() == grouped.n_obs
+    assert result.var_names.tolist() == grouped.var_names.tolist()
+    # The centroids are carried over: each group's row is its cells' (all equal).
+    centroids = result.obsm["X_metacells_centroids"]
+    labels = grouped.obs["metacells"].astype(str).to_numpy()
+    first = [int(np.flatnonzero(labels == name)[0]) for name in result.obs_names]
+    np.testing.assert_array_equal(
+        centroids, grouped.obsm["X_metacells_centroids"][first]
+    )
+
+
+def test_pbmc3k_means_match_scanpy(pbmc3k: Path, grouped: Any) -> None:
+    sc = pytest.importorskip("scanpy")
+    result = (
+        _metacells(pbmc3k)
+        .aggregate(by="metacells", layer="counts", how="mean")
+        .to_anndata()
+    )
+    reference = sc.get.aggregate(grouped, by="metacells", func="mean")
+    assert _dtype(result.X) == np.float32
+    np.testing.assert_allclose(
+        _dense(result.X),
+        reference.layers["mean"],
+        rtol=tolerance("aggregate.mean"),
+        atol=0,
+    )
+
+
+def test_neighbors_and_leiden_run_on_the_metacells(pbmc3k: Path) -> None:
+    aggregated = _metacells(pbmc3k).aggregate(by="metacells", layer="counts")
+    clustered = aggregated.neighbors(n_neighbors=10).leiden(seed=0)
+    frame = clustered.cells.to_polars()
+    assert frame.columns == ["cell_id", "metacells", "n_cells", "leiden"]
+    assert 1 < frame["leiden"].n_unique() < frame.height
+    # And on the summed counts, as on any atlas.
+    pseudobulk = (
+        aggregated.normalize_total(1e4, into="normalized")
+        .log1p(layer="normalized", into="log1p")
+        .pca(layer="log1p", into="pca", n_components=10, seed=0)
+        .neighbors("pca", n_neighbors=5)
+        .leiden(seed=0)
+        .cells.to_polars()
+    )
+    assert pseudobulk.height == frame.height
+
+
+def test_explain_and_estimate_show_the_bound(pbmc3k: Path) -> None:
+    plan = _metacells(pbmc3k)
+    aggregated = plan.aggregate(by="metacells", layer="counts")
+    text = aggregated.explain()
+    assert (
+        'AGGREGATE by="metacells" "counts" how=sum keeps "metacells_centroids" '
+        f"(<= {N_METACELLS} cells x 32738 genes)"
+    ) in text
+    logical = aggregated.explain(format="json")["logical"]
+    assert [node["name"] for node in logical][:2] == ["AGGREGATE", "METACELLS"]
+    assert logical[0]["input"] == logical[1]["id"]
+    # The estimate adds the input's run (its passes) to the aggregated plan's, priced
+    # at the bound: 52 groups read fewer bytes than the same labels copied to another
+    # column, bounded by the 2,700 cells only.
+    estimate = aggregated.estimate()
+    copied = (
+        plan.with_cells(group=cell_column("metacells"))
+        .aggregate(by="group", layer="counts")
+        .explain()
+    )
+    assert "(<= 2700 cells x 32738 genes)" in copied
+    unbounded = (
+        plan.with_cells(group=cell_column("metacells"))
+        .aggregate(by="group", layer="counts")
+        .estimate()
+    )
+    assert estimate["passes"] == unbounded["passes"] >= 2
+    assert estimate["bytes_read"] < unbounded["bytes_read"]
+    assert aggregated.cells.estimate()["n_rows"] is None
+
+
+def test_the_result_is_the_same_on_any_thread_count(pbmc3k: Path) -> None:
+    aggregated = _metacells(pbmc3k).aggregate(by="metacells", layer="log1p")
+    one = aggregated.layer("log1p").to_scipy(threads=1)
+    many = aggregated.layer("log1p").to_scipy(threads=os.cpu_count() or 1)
+    assert one.dtype == np.float32
+    np.testing.assert_array_equal(one.indptr, many.indptr)
+    np.testing.assert_array_equal(one.indices, many.indices)
+    np.testing.assert_array_equal(one.data.view(np.uint32), many.data.view(np.uint32))
+
+
+def _small(path: Path) -> Path:
+    """A 6-cell store converted from an ``.h5ad``: a categorical ``sample`` with
+    categories ``b``, ``a`` (unused ``unused``) and a null, an ``Int32`` ``plate`` with
+    a null, a float ``score``, a categorical ``empty`` with the category ``''`` and
+    ``uint32`` counts."""
+    anndata = pytest.importorskip("anndata")
+    import pandas as pd
+    from scipy.sparse import csr_matrix
+
+    counts = np.array(
+        [[1, 0, 2], [0, 0, 0], [0, 3, 0], [4, 0, 0], [1, 1, 1], [0, 2, 5]],
+        dtype=np.uint32,
+    )
+    obs = pd.DataFrame(
+        {
+            "sample": pd.Categorical(
+                ["a", "b", None, "a", "b", "b"], categories=["b", "a", "unused"]
+            ),
+            "plate": pd.array([10, -10, 2, 2, 10, None], dtype="Int32"),
+            "score": np.arange(6, dtype=np.float64),
+            "empty": pd.Categorical(["", "x", "x", "", "x", "x"]),
+        },
+        index=[f"c{index}" for index in range(6)],
+    )
+    adata = anndata.AnnData(
+        csr_matrix(counts), obs=obs, var=pd.DataFrame(index=["G1", "G2", "G3"])
+    )
+    source = path / "small.h5ad"
+    adata.write_h5ad(source)
+    store = path / "small.kyto"
+    import kyto
+
+    kyto.convert(source, store)
+    return store
+
+
+@pytest.fixture
+def small(tmp_path: Path) -> Path:
+    return _small(tmp_path)
+
+
+def _reference(store: Path, by: str, func: str = "sum") -> Any:
+    sc = pytest.importorskip("scanpy")
+    anndata = pytest.importorskip("anndata")
+    adata = anndata.read_h5ad(store.parent / "small.h5ad")
+    return sc.get.aggregate(adata, by=by, func=func)
+
+
+@pytest.mark.parametrize(
+    ("by", "names"), [("sample", ["b", "a"]), ("plate", ["-10", "2", "10"])]
+)
+def test_groups_follow_scanpys_order_without_nulls(
+    small: Path, by: str, names: list[str]
+) -> None:
+    atlas = _kyto.scan(small).with_default_layer("counts").aggregate(by)
+    frame = atlas.cells.to_polars()
+    assert frame["cell_id"].to_list() == names
+    reference = _reference(small, by)
+    assert reference.obs_names.tolist() == names
+    assert frame["n_cells"].to_list() == reference.obs["n_obs_aggregated"].tolist()
+    result = atlas.to_anndata()
+    assert _dtype(result.X) == np.uint32, "a sum keeps the layer's dtype"
+    np.testing.assert_array_equal(_dense(result.X), reference.layers["sum"])
+    # The column keeps its dtype (an Enum its categories, unused included).
+    if by == "sample":
+        assert frame.schema["sample"] == pl.Enum(["b", "a", "unused"])
+    else:
+        assert frame.schema["plate"] == pl.Int32
+
+
+def test_means_of_uint32_counts_are_float32(small: Path) -> None:
+    result = (
+        _kyto.scan(small).aggregate("sample", layer="counts", how="mean").to_anndata()
+    )
+    assert _dtype(result.X) == np.float32
+    reference = _reference(small, "sample", "mean")
+    np.testing.assert_allclose(
+        _dense(result.X), reference.layers["mean"], rtol=tolerance("aggregate.mean")
+    )
+
+
+def test_cells_after_a_filter_and_a_sink(small: Path, tmp_path: Path) -> None:
+    target = tmp_path / "pseudobulk.kyto"
+    (
+        _kyto.scan(small)
+        .with_default_layer("counts")
+        .filter(cell_column("score") >= 1)
+        .aggregate("sample")
+        .filter(cell_column("n_cells") >= 2)
+        .sink_zarr(target)
+    )
+    written = _kyto.scan(target)
+    assert written.schema()["n_cells"] == 1
+    frame = written.cells.to_polars()
+    assert frame["cell_id"].to_list() == ["b"]
+    assert frame["n_cells"].to_list() == [3]
+    assert written.schema()["embeddings"] == []
+
+
+def test_centroids_must_be_one_row_per_group(small: Path) -> None:
+    rows = np.array([[1, 1], [2, 2], [9, 9], [1, 1], [2, 3], [2, 2]], dtype=np.float32)
+    atlas = (
+        _kyto.scan(small)
+        .with_default_layer("counts")
+        .with_embedding("plate_centroids", rows[:, :1])
+        .with_embedding("sample_centroids", rows)
+    )
+    # Equal on every cell of a plate (10: c0, c4; 2: c2, c3; -10: c1): carried over.
+    by_plate = atlas.aggregate("plate")
+    assert [embedding["name"] for embedding in by_plate.schema()["embeddings"]] == [
+        "plate_centroids"
+    ]
+    with pytest.raises(StoreInputError, match="KY-E128") as raised:
+        by_plate.cells.to_polars()
+    assert "group '2'" in str(raised.value)
+    # Cell c4 has another row than the rest of sample b.
+    with pytest.raises(StoreInputError, match="KY-E128") as raised:
+        atlas.aggregate("sample").cells.to_polars()
+    assert "group 'b'" in str(raised.value)
+    assert "sample_centroids" in str(raised.value)
+    plates = (
+        atlas.with_embedding(
+            "plate_centroids",
+            np.array([[1], [3], [2], [2], [1], [5]], dtype=np.float32),
+        )
+        .aggregate("plate")
+        .to_anndata()
+    )
+    np.testing.assert_array_equal(
+        plates.obsm["X_plate_centroids"], np.array([[3], [2], [1]], dtype=np.float32)
+    )
+
+
+def test_errors_are_coded(small: Path) -> None:
+    atlas = _kyto.scan(small).with_default_layer("counts")
+    with pytest.raises(ResolutionError, match="KY-E210") as raised:
+        atlas.aggregate("smaple")
+    assert "sample" in str(raised.value)
+    with pytest.raises(PlanError, match="KY-E215") as raised:
+        atlas.aggregate("score")
+    assert "Float64" in str(raised.value)
+    with pytest.raises(PlanError, match="KY-E215"):
+        atlas.aggregate("sample", how="median")  # pyright: ignore[reportArgumentType]
+    with pytest.raises(StoreInputError, match="KY-E128") as raised:
+        atlas.aggregate("empty").collect()
+    assert "''" in str(raised.value)
+    with pytest.raises(PlanError, match="KY-E219"):
+        atlas.aggregate("plate").peek()
+
+
+def test_plan_json_round_trips_and_runs(small: Path) -> None:
+    atlas = (
+        _kyto.scan(small)
+        .with_default_layer("counts")
+        .aggregate("plate")
+        .filter(cell_column("n_cells") >= 2)
+    )
+    text = atlas.to_json()
+    nodes = json.loads(text)["nodes"]
+    assert [node["step"]["method"] for node in nodes] == [
+        "scan",
+        "with_default_layer",
+        "aggregate",
+        "filter_cells",
+    ]
+    again = _kyto.from_json(text)
+    assert again.to_json() == text
+    assert again.cells.to_polars().equals(atlas.cells.to_polars())
+    assert str(again) == str(atlas)
+
+
+def test_rank_genes_groups_runs_on_groups(pbmc3k: Path) -> None:
+    clustered = (
+        _metacells(pbmc3k)
+        .aggregate(by="metacells", layer="counts")
+        .normalize_total(1e4, into="normalized")
+        .log1p(layer="normalized", into="log1p")
+        .neighbors(n_neighbors=10)
+        .leiden(seed=0)
+    )
+    frame = clustered.rank_genes_groups(
+        "leiden", layer="log1p", method="t-test"
+    ).collect()
+    assert frame.height > 0

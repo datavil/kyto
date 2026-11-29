@@ -61,13 +61,24 @@ pub fn lazy_frame<'py>(
             // The frame keeps the plan's store alive (a collected Atlas's temporary
             // store) as long as it can be collected.
             let _store = &collected;
+            // An aggregated atlas runs on the store its aggregation writes (task 6.19).
+            let threads_argument = threads.get().into_pyobject(py)?.into_any();
+            let staged = crate::stage::stage(
+                py,
+                "rank_genes_groups",
+                &plan,
+                None,
+                Some(&threads_argument),
+                None,
+            )?;
+            let plan = &staged.plan;
             let frame = py
                 .detach(|| {
                     rank_genes_groups(
-                        &plan,
+                        plan,
                         &parameters,
                         PhysicalOptions {
-                            devices: crate::terminal::devices_for(&plan),
+                            devices: crate::terminal::devices_for(plan),
                             ..PhysicalOptions::for_threads(threads)
                         },
                         &ExecuteOptions::new(threads),

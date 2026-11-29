@@ -1024,6 +1024,84 @@ class Atlas:
         PCA "counts" -> "pca" n_components=1 seed=0
         SCAN "..." (2 cells x 3 genes)
         """
+    def aggregate(
+        self,
+        by: builtins.str,
+        *,
+        layer: builtins.str | None = None,
+        how: typing.Literal["sum", "mean"] = "sum",
+    ) -> Atlas:
+        r"""
+        Aggregate the cells by a cell column: a new atlas whose cells are its groups.
+
+        Each distinct value of ``by`` (a metacell label, a cluster, a sample) becomes
+        one cell, holding its cells of ``layer`` combined by ``how``: pseudobulk counts
+        with ``how="sum"``, as scanpy's ``sc.get.aggregate(adata, by, func="sum")``. The
+        new atlas's cell table has ``cell_id`` (the group name), ``by`` and ``n_cells``
+        (the cells in the group); its one layer, named ``layer``, holds the sums
+        (sparse); its gene table is this plan's. When the plan has the cell embedding
+        ``by + "_centroids"`` (what ``metacells(into=by)`` writes) it is carried over,
+        one row per group, and ``neighbors`` searches it by default. Every later step
+        (``neighbors``, ``leiden``, ``rank_genes_groups``, the sinks) runs on the
+        groups as on any atlas.
+
+        Groups come in scanpy's order: a categorical column's category order (cluster
+        labels ``"0"``, ``"1"``, ..., ``"10"``), a string column sorted, an integer one
+        by value. Cells whose ``by`` is null are in no group; a value no cell has is no
+        group. The cell count is known only when the plan runs: ``explain()`` shows its
+        upper bound (the cells, or ``n_metacells`` for a ``metacells`` label), and
+        ``estimate()`` prices the run at it. A run first runs this plan into a temporary
+        store holding only what the aggregation reads, sums it there one cell block at
+        a time in ``float64``, in cell order (integer counts sum exactly), and runs the
+        later steps on the result; the sums are stored in the layer's dtype (``float32``
+        rounded once), the means as ``float32``.
+
+        Parameters
+        ----------
+        by : str
+            The cell column grouped by: a ``String``, ``Enum`` or integer column, other
+            than ``"n_cells"``.
+        layer : str or None, default=None
+            The layer combined; ``None`` for the layer the latest step wrote, else the
+            default layer.
+        how : {"sum", "mean"}, default="sum"
+            ``"sum"`` adds a group's values; ``"mean"`` divides the sum by its cells.
+
+        Returns
+        -------
+        Atlas
+            A new plan whose cells are the groups; this one is unchanged. Nothing is
+            read or copied.
+
+        Raises
+        ------
+        ResolutionError
+            ``KY-E210``: ``by`` is not a cell column of the plan (with close matches).
+            ``KY-E211``: ``layer`` is ``None`` and no step wrote a layer and the plan has
+            no default layer.
+        MissingMemberError
+            ``KY-E109``: ``layer`` is not a layer of the plan.
+        StaleColumnError
+            ``KY-E301``: ``by`` is a stored derived column made stale by an earlier step.
+        PlanError
+            ``KY-E215``: ``by`` is a float or boolean column, or ``"n_cells"``; ``how``
+            is not ``"sum"`` or ``"mean"``.
+        StoreInputError
+            ``KY-E128`` when the plan runs: a group named ``""`` (a cell ID is never
+            empty), a ``uint32`` sum beyond its range, or centroids that differ within
+            a group.
+
+        Examples
+        --------
+        >>> atlas = scan(store).aggregate("cell_id", layer="counts")
+        >>> print(atlas)
+        AGGREGATE by="cell_id" "counts" how=sum (<= 2 cells x 3 genes)
+        SCAN "..." (2 cells x 3 genes)
+        >>> atlas.cells.names()
+        ['cell_id', 'n_cells']
+        >>> atlas.cells.to_polars()["n_cells"].to_list()
+        [1, 1]
+        """
     def scrublet(
         self,
         *,
@@ -2371,7 +2449,10 @@ class Atlas:
         memory and reads it from the store once (task 5.12; ``explain()`` says ``input
         held``): ``held_memory`` is what those inputs hold (part of ``peak_memory``) and
         ``passes_saved`` the passes over the store they save. Under a ``memory_limit``
-        the input is held only if the plan still fits. Nothing is read.
+        the input is held only if the plan still fits. An ``aggregate`` (task 6.19) adds
+        the run of its input (the passes and bytes add up; the peak is the larger run's,
+        with the sums held between), and the steps after it are priced at its upper
+        bound of cells. Nothing is read.
 
         Parameters
         ----------

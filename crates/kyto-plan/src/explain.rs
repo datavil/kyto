@@ -148,12 +148,12 @@ impl Explain {
     /// The explanation of `plan`, whose physical plan is `physical`.
     pub fn new(plan: &Plan, physical: &PhysicalPlan) -> Self {
         let logical = plan
-            .nodes()
+            .staged_nodes()
             .map(|node| LogicalEntry {
                 id: node.id().0,
                 name: node.name(),
                 parameters: Described(node).to_string(),
-                input: node.input().map(|input| input.id().0),
+                input: node.staged_input().map(|input| input.id().0),
                 note: note(node),
             })
             .collect();

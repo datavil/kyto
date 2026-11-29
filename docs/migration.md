@@ -70,6 +70,7 @@ plan at the end of this page.
 | `sc.tl.umap(adata)` | `atlas.umap(seed=0)` | Writes `X_umap`. |
 | `sc.tl.leiden(adata, resolution=1.0)` | `atlas.leiden(resolution=1.0, seed=0)` | Writes the cell column `leiden`. |
 | `sc.tl.louvain(adata)` | `atlas.louvain(seed=0)` | Writes the cell column `louvain`. |
+| `sc.get.aggregate(adata, by="leiden", func="sum")` | `atlas.aggregate("leiden", how="sum")` | Returns a new atlas whose cells are the groups (the summed layer sparse, keeping its name; `n_cells` per group), on which `neighbors`, `leiden` and the sinks run; after `metacells`, `aggregate("metacells")` carries the centroids. |
 | `sc.tl.rank_genes_groups(adata, "leiden", method="wilcoxon")` | `atlas.rank_genes_groups("leiden", method="wilcoxon")` | Returns a `pl.LazyFrame` (one row per group and gene) instead of filling `adata.uns`; `sc.get.rank_genes_groups_df` is its `collect()`. |
 
 ## Reading results

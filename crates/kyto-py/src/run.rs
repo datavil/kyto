@@ -80,6 +80,30 @@ where
     F: FnOnce(&Pipeline, ExecuteOptions) -> Result<T, KytoError> + Send + 'static,
 {
     let pipeline = Pipeline::new(physical, 0).map_err(|error| to_py_err(py, &error))?;
+    run_job(py, threads, progress, move |options| {
+        consume(&pipeline, options)
+    })
+}
+
+/// Run `job` on a worker thread with options of `threads` threads and a control of its
+/// own, as [`run_plan`] runs a pipeline: the GIL released, `progress` called on this
+/// thread, a signal or a raise from `progress` cancelling it through the control (the
+/// job stops at its next check) before it is re-raised. The aggregation of task 6.19
+/// runs this way.
+///
+/// # Errors
+/// `job`'s errors; `KY-E502` if the worker thread cannot be started; whatever a signal
+/// handler or `progress` raises.
+pub fn run_job<T, F>(
+    py: Python<'_>,
+    threads: NonZeroUsize,
+    progress: Option<&Bound<'_, PyAny>>,
+    job: F,
+) -> PyResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(ExecuteOptions) -> Result<T, KytoError> + Send + 'static,
+{
     let control = RunControl::new();
     let options = ExecuteOptions::new(threads).with_control(control.clone());
     let (sender, receiver) = mpsc::channel();
@@ -87,7 +111,7 @@ where
         .name("kyto-run".to_owned())
         .spawn(move || {
             // The receiver may be gone only if this thread outlived the call: never.
-            let _ = sender.send(consume(&pipeline, options));
+            let _ = sender.send(job(options));
         })
         .map_err(|error| {
             let error = KytoError::ThreadStart {

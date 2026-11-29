@@ -11,7 +11,8 @@
 //! the plan resolves (`features`, metadata only); show the first rows of the plan's
 //! cell table from the store's tables alone (`peek`, task 8.3); read the scanned
 //! store's `provenance.json` (`metadata`).
-//! Does not: write anything (no temporary store), read a layer outside the features'
+//! Does not: write anything (no temporary store, but for an aggregate staged before a
+//! run, task 6.19), read a layer outside the features
 //! leaves, or decide how a name resolves (`kyto_core::Resolver` does).
 
 use std::path::Path;
@@ -28,6 +29,7 @@ use pyo3::prelude::*;
 use crate::errors::to_py_err;
 use crate::handoff;
 use crate::run::run_with;
+use crate::stage::{Staged, stage};
 use crate::terminal::{self, invalid};
 
 /// The prefix of the hidden columns a feature-access call computes. Never written: the
@@ -62,6 +64,9 @@ struct Streamed {
     cells: Vec<u64>,
     columns: Vec<DataFrame>,
     genes: Option<Genes>,
+    /// The plan that ran: the one given, or rebased onto the store an aggregate wrote
+    /// (task 6.19; positions and genes refer to its store), with that store kept.
+    staged: Staged,
 }
 
 /// Run `plan`, reading only `reads`, keeping the cell positions, the cell columns in
@@ -80,6 +85,16 @@ fn stream(
             _ => None,
         })
         .collect();
+    // An aggregated atlas runs on the store its aggregation writes (task 6.19).
+    let staged = stage(
+        py,
+        function,
+        plan,
+        args.memory_limit,
+        args.threads,
+        args.progress,
+    )?;
+    let plan = &staged.plan;
     let store = plan.root().source().to_owned();
     let output = Output::members(plan, reads).map_err(|error| to_py_err(py, &error))?;
     let run = terminal::output_run_arguments(
@@ -90,7 +105,7 @@ fn stream(
         args.threads,
         args.progress,
     )?;
-    run_with(
+    let streamed = run_with(
         py,
         &run.physical,
         run.threads,
@@ -113,13 +128,16 @@ fn stream(
                 }
                 stream.recycle(block);
             }
-            Ok(Streamed {
-                cells,
-                columns,
-                genes: stream.genes().cloned(),
-            })
+            Ok((cells, columns, stream.genes().cloned()))
         },
-    )
+    )?;
+    let (cells, columns, genes) = streamed;
+    Ok(Streamed {
+        cells,
+        columns,
+        genes,
+        staged,
+    })
 }
 
 /// The scanned store's path, after checking that its `schema.json` is still the one
@@ -330,7 +348,7 @@ fn cell_frame(
     let kept = limit.map_or(streamed.cells.len(), |limit| {
         streamed.cells.len().min(limit)
     });
-    let ids = cell_ids_at(py, plan, &streamed.cells[..kept])?;
+    let ids = cell_ids_at(py, &streamed.staged.plan, &streamed.cells[..kept])?;
     let mut frame_columns: Vec<Column> = Vec::with_capacity(names.len() + 1);
     frame_columns.push(Series::new("cell_id".into(), ids).into_column());
     for (hidden_name, name) in hidden_names.iter().zip(&names) {
@@ -460,7 +478,7 @@ pub fn cell_ids(
         return all_cell_ids(py, plan);
     }
     let streamed = stream(py, function, plan, Vec::new(), args)?;
-    cell_ids_at(py, plan, &streamed.cells)
+    cell_ids_at(py, &streamed.staged.plan, &streamed.cells)
 }
 
 /// The gene IDs of `plan`'s output, in order: from the plan when it knows them (no
@@ -476,7 +494,10 @@ pub fn gene_ids(
         return Ok(plan.genes().to_vec());
     }
     let streamed = stream(py, function, plan, Vec::new(), args)?;
-    Ok(present_genes(plan, streamed.genes.as_ref()))
+    Ok(present_genes(
+        &streamed.staged.plan,
+        streamed.genes.as_ref(),
+    ))
 }
 
 /// The IDs of the genes a run left present (`None`: every gene of the store).
@@ -511,7 +532,9 @@ pub fn count(
         Axis::Genes => streamed
             .genes
             .as_ref()
-            .map_or(plan.root().schema().n_genes, |genes| genes.len() as u64),
+            .map_or(streamed.staged.plan.root().schema().n_genes, |genes| {
+                genes.len() as u64
+            }),
     })
 }
 

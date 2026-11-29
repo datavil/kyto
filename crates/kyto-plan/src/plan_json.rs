@@ -34,6 +34,7 @@ use kyto_core::{AtlasSchema, ExprJson, FloatDtype, GeneIds};
 use kyto_error::KytoError;
 use serde::{Deserialize, Serialize};
 
+use crate::aggregate::AggregateHow;
 use crate::cluster::{Cluster, ClusterMethod};
 use crate::cross_cell::{CrossCellOp, HvgFlavor};
 use crate::device_placement::DeviceRequest;
@@ -211,6 +212,12 @@ enum Step {
         seed: u64,
         into: String,
     },
+    /// `aggregate` (task 6.19): the root of the plan above it.
+    Aggregate {
+        by: String,
+        layer: String,
+        how: AggregateHow,
+    },
     SinkZarr {
         path: String,
     },
@@ -231,6 +238,11 @@ impl Step {
     /// The step of `node` (its parameters only).
     fn of(node: &Plan) -> Self {
         match node {
+            Plan::Scan(scan) if let Some(origin) = scan.params().aggregated() => Self::Aggregate {
+                by: origin.by().to_owned(),
+                layer: origin.layer().to_owned(),
+                how: origin.how(),
+            },
             Plan::Scan(scan) => {
                 let scan = scan.params();
                 let gene_ids = scan.gene_ids();
@@ -486,6 +498,7 @@ impl Step {
             Self::Umap { .. } => "umap",
             Self::WithEmbedding { .. } => "with_embedding",
             Self::Metacells { .. } => "metacells",
+            Self::Aggregate { .. } => "aggregate",
             Self::SinkZarr { .. } => "sink_zarr",
             Self::SinkH5ad { .. } => "sink_h5ad",
         }
@@ -680,6 +693,7 @@ impl Step {
                 seed,
                 into,
             }),
+            Self::Aggregate { by, layer, how } => input.aggregate(&by, Some(&layer), how),
             Self::SinkZarr { path } => input.sink(Sink::Zarr { path }),
             Self::SinkH5ad { path } => input.sink(Sink::H5ad { path }),
         };
@@ -966,13 +980,13 @@ impl Plan {
     /// The plan JSON of this plan: one line of text, the same for equal plans (see the
     /// module documentation for the format). [`Plan::from_json`] reads it back.
     pub fn to_json(&self) -> String {
-        let mut nodes: Vec<&Self> = self.nodes().collect();
+        let mut nodes: Vec<&Self> = self.staged_nodes().collect();
         nodes.reverse();
         let nodes = nodes
             .into_iter()
             .map(|node| NodeJson {
                 id: node.id(),
-                input: node.input().map(|input| input.id()),
+                input: node.staged_input().map(|input| input.id()),
                 step: Step::of(node),
             })
             .collect();
@@ -1001,6 +1015,17 @@ impl Plan {
     pub fn from_json(text: &str) -> Result<Arc<Self>, KytoError> {
         read_plan_json(text).map_err(|located| *located.error)
     }
+}
+
+/// `input` extended by `node`'s step, through its builder (task 6.19: the steps above
+/// an aggregate replayed onto the store it wrote).
+///
+/// # Errors
+/// Any error the step's builder raises on `input`.
+pub(crate) fn replay_node(node: &Plan, input: &Arc<Plan>) -> Result<Arc<Plan>, KytoError> {
+    Step::of(node)
+        .apply(input, node.node().method())
+        .map_err(|located| *located.error)
 }
 
 /// The plan `text` describes ([`Plan::from_json`]), or the first error and where it is.

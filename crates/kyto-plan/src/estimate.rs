@@ -251,6 +251,31 @@ impl CostEstimate {
     }
 }
 
+impl CostEstimate {
+    /// The estimate of a run made of this one and then `later` (task 6.19: an
+    /// aggregate's input, then the plan above it): passes and bytes read add up, the
+    /// peak is the larger stage's (its blocks and resident bytes) plus `held` bytes the
+    /// first stage leaves for the second (the aggregated sums), held memory is the
+    /// larger, and the device is `later`'s.
+    pub fn then(self, later: Self, held: u64) -> Self {
+        let first_peak = self.peak_memory().saturating_add(held);
+        let (block_memory, resident_memory) = if first_peak > later.peak_memory() {
+            (self.block_memory, self.resident_memory.saturating_add(held))
+        } else {
+            (later.block_memory, later.resident_memory)
+        };
+        Self {
+            passes: self.passes.saturating_add(later.passes),
+            passes_saved: self.passes_saved.saturating_add(later.passes_saved),
+            bytes_read: self.bytes_read.saturating_add(later.bytes_read),
+            block_memory,
+            resident_memory,
+            held_memory: self.held_memory.max(later.held_memory),
+            device: later.device,
+        }
+    }
+}
+
 /// `passes=1 bytes_read=18820524 peak_memory=60801241 device=cpu` (bytes).
 impl fmt::Display for CostEstimate {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

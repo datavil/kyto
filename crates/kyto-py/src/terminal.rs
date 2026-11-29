@@ -4,6 +4,8 @@
 //! Does: check `threads` (at least 1, `None` for one per core) and `progress` (callable
 //! or `None`) with `KY-E215`; parse `memory_limit` (`"4GB"` or a byte count, task 5.5)
 //! and fit the physical plan to it (`KY-E401` before anything runs).
+//! An aggregated atlas is staged first (task 6.19, `stage.rs`): its input runs and is
+//! aggregated before the physical plan of the steps above is built.
 //! Does not: run the plan (`run::run_plan` does) or hold any state (R7).
 
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -18,6 +20,7 @@ use pyo3::types::PyString;
 use std::sync::Arc;
 
 use crate::errors::to_py_err;
+use crate::stage::{Staged, stage};
 
 /// How a terminal runs: the physical plan (fitted to the memory limit) and its threads.
 pub struct RunArguments {
@@ -25,6 +28,9 @@ pub struct RunArguments {
     pub physical: PhysicalPlan,
     /// The threads of the run.
     pub threads: NonZeroUsize,
+    /// The aggregated store an aggregated atlas runs on (task 6.19), kept while the
+    /// run arguments live.
+    pub staged: Staged,
 }
 
 /// `KY-E215` for argument `parameter` of `function`.
@@ -156,9 +162,26 @@ pub fn output_run_arguments(
     threads_argument: Option<&Bound<'_, PyAny>>,
     progress: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<RunArguments> {
+    let limit_argument = limit;
     let limit = memory_limit(py, function, limit)?;
     let threads = threads(py, function, threads_argument)?;
     check_progress(py, function, progress)?;
+    // An aggregated atlas runs on the store its aggregation writes (task 6.19).
+    let staged = stage(
+        py,
+        function,
+        output.plan(),
+        limit_argument,
+        threads_argument,
+        progress,
+    )?;
+    let output = if staged.rebased() {
+        output
+            .with_plan(&staged.plan)
+            .map_err(|error| to_py_err(py, &error))?
+    } else {
+        output
+    };
     // One block in flight per thread (task 5.13); a memory limit fits fewer.
     let options = PhysicalOptions {
         devices: devices_for(output.plan()),
@@ -170,5 +193,9 @@ pub fn output_run_arguments(
         Some(limit) => PhysicalPlan::within_memory_limit(optimized, options, limit)
             .map_err(|error| to_py_err(py, &error))?,
     };
-    Ok(RunArguments { physical, threads })
+    Ok(RunArguments {
+        physical,
+        threads,
+        staged,
+    })
 }

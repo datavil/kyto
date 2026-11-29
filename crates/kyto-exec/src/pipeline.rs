@@ -294,6 +294,15 @@ impl Pipeline {
             let lowered = stages.len();
             match node.operation() {
                 Operation::Scan { plan, reads } => {
+                    // An aggregated atlas runs on the store its aggregation writes:
+                    // its input is staged and the plan rebased first (task 6.19).
+                    if plan.root().aggregated().is_some() {
+                        return Err(KytoError::NotImplementedYet {
+                            method: "Pipeline::new on an aggregate not staged".to_owned(),
+                            task: "6.19 (stage it: run its input, aggregate_store, Plan::rebase)"
+                                .to_owned(),
+                        });
+                    }
                     scan = Some((Arc::clone(plan), layer_names(reads).collect()));
                     if let Blocks::Cells(cells) = executions[index].blocks() {
                         block_cells = NonZeroU64::new(cells);

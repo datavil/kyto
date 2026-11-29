@@ -21,6 +21,7 @@ pub mod qc;
 pub mod rank_genes;
 pub mod run;
 pub mod sink_h5ad;
+pub mod stage;
 pub mod terminal;
 pub mod to_anndata;
 

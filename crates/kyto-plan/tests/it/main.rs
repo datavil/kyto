@@ -8,6 +8,7 @@ mod property_cases;
 
 mod support;
 
+mod aggregate;
 mod build_validation;
 mod chain_defaults;
 mod column_dtype_polars;

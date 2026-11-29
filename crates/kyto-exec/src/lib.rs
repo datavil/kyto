@@ -36,11 +36,14 @@
 //! connectivities ([`UmapStatistics`]; [`umap_layout`] lays out any connectivity
 //! graph). `metacells` (task 6.16, opt-in) groups an embedding's cells by e-means
 //! into a label column and a centroid embedding ([`MetacellStatistics`]; [`metacells`]
-//! on any rows).
+//! on any rows). `aggregate` (task 6.19) writes a store whose cells are the groups of
+//! a cell column of another ([`aggregate_store`]: sums or means of a layer, the
+//! metacell centroids carried over).
 //! Does not: build or optimize plans, or implement algorithms (see kyto-algo).
 //!
 //! `unsafe` is allowed here, only in kernels, each block with a `// SAFETY:` note.
 
+mod aggregate;
 mod block_stream;
 mod cell_block_pool;
 mod cell_steps;
@@ -89,6 +92,7 @@ mod umap_power;
 mod umap_sgd;
 mod umap_spectral;
 
+pub use aggregate::aggregate_store;
 pub use block_stream::BlockStream;
 pub use cell_block_pool::CellBlockPool;
 pub use cluster_graph::CellGraph;

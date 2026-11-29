@@ -38,7 +38,7 @@ Ranges:
 | `LineageError` | `ValueError` | A column is asked to be recomputed but records no lineage to recompute it from. | [KY-E302](#ky-e302), [KY-E303](#ky-e303), [KY-E304](#ky-e304) |
 | `MemoryLimitError` | `MemoryError` | A plan cannot run within its memory limit. | [KY-E401](#ky-e401), [KY-E402](#ky-e402) |
 | `DeviceError` | `RuntimeError` | The requested device cannot run part of the plan. | [KY-E501](#ky-e501), [KY-E502](#ky-e502), [KY-E504](#ky-e504), [KY-E505](#ky-e505) |
-| `StoreInputError` | `ValueError` | Data, names, parameters or selections given to a store writer or reader break the store format (docs/format.md). | [KY-E102](#ky-e102), [KY-E103](#ky-e103), [KY-E104](#ky-e104), [KY-E105](#ky-e105), [KY-E106](#ky-e106), [KY-E111](#ky-e111), [KY-E112](#ky-e112), [KY-E114](#ky-e114), [KY-E117](#ky-e117), [KY-E118](#ky-e118), [KY-E119](#ky-e119), [KY-E123](#ky-e123), [KY-E124](#ky-e124), [KY-E125](#ky-e125) |
+| `StoreInputError` | `ValueError` | Data, names, parameters or selections given to a store writer or reader break the store format (docs/format.md). | [KY-E102](#ky-e102), [KY-E103](#ky-e103), [KY-E104](#ky-e104), [KY-E105](#ky-e105), [KY-E106](#ky-e106), [KY-E111](#ky-e111), [KY-E112](#ky-e112), [KY-E114](#ky-e114), [KY-E117](#ky-e117), [KY-E118](#ky-e118), [KY-E119](#ky-e119), [KY-E123](#ky-e123), [KY-E124](#ky-e124), [KY-E125](#ky-e125), [KY-E128](#ky-e128) |
 | `CorruptStoreError` | `ValueError` | A store on disk breaks the store format (docs/format.md). | [KY-E107](#ky-e107), [KY-E113](#ky-e113), [KY-E116](#ky-e116), [KY-E122](#ky-e122), [KY-E126](#ky-e126), [KY-E127](#ky-e127) |
 | `FormatVersionError` | `ValueError` | A store has a format_version this kyto does not read (format.md section 11). | [KY-E115](#ky-e115) |
 | `StoreIOError` | `RuntimeError` | The file system or the Zarr layer failed while reading or writing a store. | [KY-E110](#ky-e110) |
@@ -370,6 +370,17 @@ A store was changed on disk after a plan scanned it.
 - Fields:
     - `store` (str): The store path. Example: `pbmc.kyto`.
     - `problem` (str): What differs from the scan's snapshot. Example: `its schema.json is not the one the plan read`.
+
+## KY-E128
+
+The groups of an aggregate step cannot become the cells of the aggregated atlas.
+
+- Class: `StoreInputError`
+- Message: `aggregate(by='{by}') cannot make its groups into cells: {problem}`
+- Hint: `change those values before aggregate (with_cells(...) to rename or recode them, filter(...) to drop their cells), or group by another column`
+- Fields:
+    - `by` (str): The cell column grouped by. Example: `metacells`.
+    - `problem` (str): Which group, and why it cannot be a cell. Example: `a group is named '' and a cell ID is never empty (format.md section 5.2)`.
 
 ## KY-E201
 

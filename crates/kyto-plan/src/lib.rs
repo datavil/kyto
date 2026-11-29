@@ -35,6 +35,7 @@
 //! tables alone answer (`KY-E219` when it needs a layer, an embedding or a graph).
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod chain_defaults;
 mod cluster;
 mod cross_cell;
@@ -75,6 +76,7 @@ mod with_columns;
 mod with_default_layer;
 mod with_embedding;
 
+pub use aggregate::{Aggregate, AggregateHow, GROUP_SIZE_COLUMN};
 pub use chain_defaults::ChainStep;
 pub use cluster::{Cluster, ClusterMethod};
 pub use cross_cell::{CrossCell, CrossCellOp, HvgFlavor, hvg_columns, loadings_name};

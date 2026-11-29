@@ -271,6 +271,14 @@ pub enum KytoError {
         /// What differs from the scan's snapshot.
         problem: String,
     },
+    /// KY-E128: The groups of an aggregate step cannot become the cells of the aggregated atlas.
+    #[error("KY-E128: aggregate(by='{by}') cannot make its groups into cells: {problem}")]
+    AggregateGroups {
+        /// The cell column grouped by.
+        by: String,
+        /// Which group, and why it cannot be a cell.
+        problem: String,
+    },
     /// KY-E201: A feature name matches more than one feature.
     #[error("KY-E201: ambiguous name '{name}': it matches {}", quoted_list(.candidates))]
     AmbiguousName {
@@ -579,7 +587,7 @@ pub enum KytoError {
 
 impl KytoError {
     /// Every registered code, in `errors.toml` order.
-    pub const CODES: [&'static str; 59] = [
+    pub const CODES: [&'static str; 60] = [
         "KY-E101",
         "KY-E102",
         "KY-E103",
@@ -607,6 +615,7 @@ impl KytoError {
         "KY-E125",
         "KY-E126",
         "KY-E127",
+        "KY-E128",
         "KY-E201",
         "KY-E202",
         "KY-E203",
@@ -671,6 +680,7 @@ impl KytoError {
             Self::InvalidRemoteStore { .. } => "KY-E125",
             Self::CorruptMember { .. } => "KY-E126",
             Self::StoreChanged { .. } => "KY-E127",
+            Self::AggregateGroups { .. } => "KY-E128",
             Self::AmbiguousName { .. } => "KY-E201",
             Self::MixedAxes { .. } => "KY-E202",
             Self::RemovedGene { .. } => "KY-E203",
@@ -736,6 +746,7 @@ impl KytoError {
             Self::InvalidRemoteStore { .. } => "StoreInputError",
             Self::CorruptMember { .. } => "CorruptStoreError",
             Self::StoreChanged { .. } => "CorruptStoreError",
+            Self::AggregateGroups { .. } => "StoreInputError",
             Self::AmbiguousName { .. } => "ResolutionError",
             Self::MixedAxes { .. } => "AxisError",
             Self::RemovedGene { .. } => "RemovedFeatureError",
@@ -854,6 +865,9 @@ impl KytoError {
             }
             Self::StoreChanged { .. } => {
                 "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e127"
+            }
+            Self::AggregateGroups { .. } => {
+                "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e128"
             }
             Self::AmbiguousName { .. } => {
                 "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e201"
@@ -1037,6 +1051,9 @@ impl KytoError {
             }
             Self::StoreChanged { .. } => {
                 String::from("scan the store again and rebuild the plan; a plan answers from the store as it was when scanned")
+            }
+            Self::AggregateGroups { .. } => {
+                String::from("change those values before aggregate (with_cells(...) to rename or recode them, filter(...) to drop their cells), or group by another column")
             }
             Self::AmbiguousName { candidates, .. } => {
                 format!("pass one full name instead, one of {}; where two share a full name, use cell_column(...), gene_expression(..., layer=...) or cell_embedding(...)", quoted_list(candidates))
@@ -1270,6 +1287,10 @@ impl KytoError {
             ],
             Self::StoreChanged { store, problem } => vec![
                 ("store", FieldValue::Str(store.clone())),
+                ("problem", FieldValue::Str(problem.clone())),
+            ],
+            Self::AggregateGroups { by, problem } => vec![
+                ("by", FieldValue::Str(by.clone())),
                 ("problem", FieldValue::Str(problem.clone())),
             ],
             Self::AmbiguousName { name, candidates } => vec![
@@ -1562,6 +1583,10 @@ impl KytoError {
             Self::StoreChanged {
                 store: "pbmc.kyto".to_owned(),
                 problem: "its schema.json is not the one the plan read".to_owned(),
+            },
+            Self::AggregateGroups {
+                by: "metacells".to_owned(),
+                problem: "a group is named '' and a cell ID is never empty (format.md section 5.2)".to_owned(),
             },
             Self::AmbiguousName {
                 name: "CD3E".to_owned(),

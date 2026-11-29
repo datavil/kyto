@@ -42,7 +42,7 @@
           "enum": [
             "with_default_layer", "on", "filter_cells", "filter_genes", "select_genes", "take_cells",
             "normalize_total", "log1p", "scale", "highly_variable_genes", "pca", "with_cells",
-            "with_genes", "neighbors", "leiden", "louvain", "umap", "scrublet", "with_embedding", "metacells", "sink_zarr", "sink_h5ad"
+            "with_genes", "neighbors", "leiden", "louvain", "umap", "scrublet", "with_embedding", "metacells", "aggregate", "sink_zarr", "sink_h5ad"
           ]
         }}}}}
       ]
@@ -84,6 +84,7 @@
         {"if": {"required": ["method"], "properties": {"method": {"const": "scrublet"}}}, "then": {"$ref": "#/$defs/scrublet"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "with_embedding"}}}, "then": {"$ref": "#/$defs/with_embedding"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "metacells"}}}, "then": {"$ref": "#/$defs/metacells"}},
+        {"if": {"required": ["method"], "properties": {"method": {"const": "aggregate"}}}, "then": {"$ref": "#/$defs/aggregate"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "sink_zarr"}}}, "then": {"$ref": "#/$defs/sink"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "sink_h5ad"}}}, "then": {"$ref": "#/$defs/sink"}}
       ]
@@ -266,6 +267,17 @@
         "epochs": {"$ref": "#/$defs/uint", "description": "1 to 25 (KY-E215)."},
         "seed": {"$ref": "#/$defs/uint"},
         "into": {"type": "string", "description": "The cell column; the centroids go to the cell embedding <into>_centroids."}
+      }
+    },
+    "aggregate": {
+      "description": "aggregate: a new atlas whose cells are the groups of a cell column (task 6.19); the steps after it build on that atlas.",
+      "required": ["by", "layer", "how"],
+      "additionalProperties": false,
+      "properties": {
+        "method": true,
+        "by": {"type": "string", "description": "A String, Enum or integer cell column, not n_cells (KY-E215)."},
+        "layer": {"type": "string"},
+        "how": {"enum": ["sum", "mean"]}
       }
     },
     "scrublet": {

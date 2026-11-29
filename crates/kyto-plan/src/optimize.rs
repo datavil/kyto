@@ -73,6 +73,8 @@ impl Default for OptimizeOptions {
 pub struct Output {
     pub(crate) plan: Arc<Plan>,
     pub(crate) reads: Members,
+    /// Whether it reads every member of the plan ([`Output::all`]).
+    everything: bool,
 }
 
 impl Output {
@@ -81,6 +83,7 @@ impl Output {
         Self {
             plan: Arc::clone(plan),
             reads: all_members(plan.schema()),
+            everything: true,
         }
     }
 
@@ -110,7 +113,22 @@ impl Output {
         Ok(Self {
             plan: Arc::clone(plan),
             reads,
+            everything: false,
         })
+    }
+
+    /// This output of `plan` instead (task 6.19: the plan rebased onto the store an
+    /// aggregate wrote): every member of `plan` for an [`Output::all`], else the same
+    /// members.
+    ///
+    /// # Errors
+    /// `KY-E109` for a member `plan` does not output.
+    pub fn with_plan(&self, plan: &Arc<Plan>) -> Result<Self, KytoError> {
+        if self.everything {
+            Ok(Self::all(plan))
+        } else {
+            Self::members(plan, self.reads.iter().cloned())
+        }
     }
 
     /// The plan read.

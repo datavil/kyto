@@ -358,3 +358,10 @@ kind = "relative"
 task = "6.16"
 tests = ["tests/test_metacells.py"]
 reason = "One-sided: e-means' mean training MSE over 50 seeds at 3 epochs may not exceed Lloyd's at 25 iterations (scikit-learn, random init, 50 seeds); over 100 seeds on pbmc3k -1.07% +- 0.29% (k=13) and -0.32% +- 0.04% (k=52). The NumPy reference is compared bit for bit."
+
+[aggregate.mean]
+value = 6e-8
+kind = "relative"
+task = "6.19"
+tests = ["tests/test_aggregate.py"]
+reason = "kyto stores a group's mean as float32 rounded once from the float64 mean scanpy returns: at most half a float32 ulp, 2^-24 = 5.96e-8 relative (sums are bit for bit, integer counts)."

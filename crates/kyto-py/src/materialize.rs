@@ -40,7 +40,8 @@ pub struct Materialized {
 /// `WITH_DEFAULT_LAYER` steps (they change no data).
 fn bare_scan(plan: &Plan) -> Option<&str> {
     match plan {
-        Plan::Scan(node) => Some(node.params().source()),
+        // An aggregated atlas's store is written by the run (task 6.19).
+        Plan::Scan(node) if node.params().aggregated().is_none() => Some(node.params().source()),
         Plan::WithDefaultLayer(node) => node.input().and_then(|input| bare_scan(input)),
         _ => None,
     }
@@ -69,7 +70,7 @@ pub fn sink(
 /// [`sink`] writing only `reads` of the plan's output (a new target, never replacing
 /// one).
 #[allow(clippy::too_many_arguments)]
-fn sink_members(
+pub(crate) fn sink_members(
     py: Python<'_>,
     function: &str,
     plan: &Arc<Plan>,

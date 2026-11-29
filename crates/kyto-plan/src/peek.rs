@@ -42,6 +42,13 @@ impl Plan {
     /// graph (a QC column, a filter on expression values, a clustering), naming the
     /// step and what it reads.
     pub fn peek_output(self: &Arc<Self>) -> Result<Output, KytoError> {
+        // An aggregated atlas's cells exist only once its input has run (task 6.19).
+        if let Some(origin) = self.root().aggregated() {
+            return Err(KytoError::PeekNeedsData {
+                step: "aggregate".to_owned(),
+                member: Member::Layer(origin.layer().to_owned()).to_string(),
+            });
+        }
         let columns = self
             .schema()
             .cells

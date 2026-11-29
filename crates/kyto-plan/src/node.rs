@@ -221,6 +221,30 @@ impl NodeState {
         }
     }
 
+    /// The state of the root of an aggregated atlas (task 6.19) built on a node whose
+    /// state is `input`: the next ID, the aggregated schema, the aggregated layer as
+    /// default and chain layer, the centroids (if carried) as the chain's embedding,
+    /// the cell axis changed by `aggregate`; the store, genes (kept and removed),
+    /// device and gene axis change carried from `input` (R9: a gene removed below is
+    /// still removed).
+    pub(crate) fn aggregated(
+        input: &Self,
+        schema: PlanSchema,
+        origin: &crate::aggregate::Aggregate,
+    ) -> Self {
+        let layer: Arc<str> = Arc::from(origin.layer());
+        Self {
+            id: NodeId(input.id.0 + 1),
+            schema: Arc::new(schema),
+            default_layer: Some(Arc::clone(&layer)),
+            chain_layer: Some(layer),
+            chain_embedding: origin.centroids().map(Arc::from),
+            cell_axis_changed_by: Some("aggregate"),
+            rewritten_layers: Arc::new(BTreeMap::new()),
+            ..input.clone()
+        }
+    }
+
     /// The state of `node` built on a node whose state is `input`.
     pub(crate) fn child(input: &Self, node: &impl Transform) -> Self {
         let mut state = Self {
