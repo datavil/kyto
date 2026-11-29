@@ -39,7 +39,7 @@ pub enum Metric {
 pub enum NeighborSearch {
     /// Exact blocked search.
     Exact,
-    /// Approximate search (HNSW).
+    /// Approximate search (cluster blocks, task 12.11).
     Approximate,
 }
 

@@ -3,8 +3,8 @@
 Usage: ``neighbor_recall.py EXACT_KYTO_OUT SCANPY_OUT.h5ad [APPROXIMATE_KYTO_OUT]``.
 
 The neighbour steps the 12.1 table compares are not equal in accuracy: scanpy's
-pynndescent is approximate, kyto's ``search="exact"`` is exact and its HNSW is
-approximate. This states how approximate, per cell (memory/workflow_benchmark.md: a
+pynndescent is approximate, kyto's ``search="exact"`` is exact and its
+``search="approximate"`` (HNSW until 12.11, cluster blocks since) is approximate. This states how approximate, per cell (memory/workflow_benchmark.md: a
 mean hides cells with recall 0). Graphs are aligned by cell ID; a cell's recall is the
 share of its exact neighbours (the ``distances`` graph of the exact kyto run) that the
 other graph also lists. Both embeddings come from the same PCA up to float rounding
@@ -69,7 +69,7 @@ def main() -> None:
     if len(sys.argv) > 3:
         approximate_ids, approximate = kyto_graph(sys.argv[3])
         assert approximate_ids == exact_ids
-        result["kyto_hnsw"] = recall(exact, approximate)
+        result["kyto_approximate"] = recall(exact, approximate)
     print(json.dumps(result))
 
 

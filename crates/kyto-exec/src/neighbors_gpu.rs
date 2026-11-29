@@ -13,7 +13,7 @@
 //! row's result is the CPU's. Otherwise (or if the farthest key is not finite) the row
 //! is searched again on the CPU against every row. So the result is the CPU's exact
 //! search, bit for bit, on any thread count, whatever the GPU's rounding (R11).
-//! Does not: approximate search (HNSW stays on the CPU: no GPU kernel, so `auto` keeps
+//! Does not: approximate search (it stays on the CPU: no GPU kernel, so `auto` keeps
 //! the step there), or weight the graph.
 
 use kyto_error::KytoError;

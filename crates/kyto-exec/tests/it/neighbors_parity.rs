@@ -1,4 +1,4 @@
-//! Task 6.6: nearest neighbours against scanpy, and HNSW recall.
+//! Task 6.6: nearest neighbours against scanpy, and the approximate search's recall.
 //!
 //! The stored scanpy reference `neighbors` (`tests/fixtures/make_reference.py`:
 //! `pp.neighbors(n_neighbors=15, n_pcs, metric="euclidean")` on the reference `pca`
@@ -11,11 +11,11 @@
 //! cell), and scanpy keeping a cell as its own neighbour when a duplicate of it comes
 //! first (kyto excludes the cell by position). Measured: pbmc3k every row equal,
 //! distances to 1.2e-7 relative; synthetic 490 of 500 rows equal, the other 10 its
-//! duplicate cells (7 ties, 3 self loops). HNSW recall 0.99997 on pbmc3k (0.99992
-//! with `hnsw_rs` before 6.17), 1.0 on synthetic; on kyto's own PCA, 0.99989 overlap with scanpy. The whole pipeline (kyto's own PCA, then `neighbors`) is compared
+//! duplicate cells (7 ties, 3 self loops). Approximate recall (12.11's cluster blocks)
+//! is printed for pbmc3k and synthetic (HNSW gave 0.99997 and 1.0); on kyto's own PCA, 0.99989 overlap with scanpy. The whole pipeline (kyto's own PCA, then `neighbors`) is compared
 //! as a neighbour overlap, since kyto's PCA differs from scanpy's in the last digits.
-//! Approximate search (HNSW) is compared with the exact graph; its recall is printed
-//! (`--nocapture`) and must stay at or above `neighbors.hnsw_recall`.
+//! Approximate search (cluster blocks) is compared with the exact graph; its recall is
+//! printed (`--nocapture`) and must stay at or above `neighbors.approximate_recall`.
 
 // A test crate: helpers outside `#[test]` fns may unwrap too (clippy.toml allows it in tests).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -260,7 +260,7 @@ fn in_pool<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
 }
 
 #[test]
-fn exact_matches_scanpy_and_hnsw_recall_on_fixtures() {
+fn exact_matches_scanpy_and_approximate_recall_on_fixtures() {
     let work = tempfile::tempdir().unwrap();
     let all = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     for name in ["synthetic", "pbmc3k"] {
@@ -311,18 +311,18 @@ fn exact_matches_scanpy_and_hnsw_recall_on_fixtures() {
         .unwrap();
         assert_eq!(
             approximate, approximate_all,
-            "{name}: HNSW at 1 and {all} threads"
+            "{name}: approximate at 1 and {all} threads"
         );
         let approximate_rows = kyto_rows(&approximate);
         let found = recall(&approximate_rows, &exact_rows);
         let found_scanpy = recall(&approximate_rows, &scanpy);
-        let bound = tolerance("neighbors.hnsw_recall");
+        let bound = tolerance("neighbors.approximate_recall");
         eprintln!(
-            "{name}: HNSW recall {found:.5} of kyto's exact neighbours, {found_scanpy:.5} \
+            "{name}: approximate recall {found:.5} of kyto's exact neighbours, {found_scanpy:.5} \
              of scanpy's (bound {bound})"
         );
-        assert!(found >= bound, "{name}: HNSW recall {found}");
-        // Every distance HNSW writes is exact.
+        assert!(found >= bound, "{name}: approximate recall {found}");
+        // Every distance the approximate search writes is exact.
         for (ours, exact) in approximate_rows.iter().zip(&exact_rows) {
             for &(id, distance) in ours {
                 if let Some(&(_, expected)) = exact.iter().find(|entry| entry.0 == id) {
@@ -330,7 +330,7 @@ fn exact_matches_scanpy_and_hnsw_recall_on_fixtures() {
                 }
             }
         }
-        // Another seed builds another index, not another result beyond the bound.
+        // Another seed draws other clusters, not another result beyond the bound.
         let reseeded = nearest_neighbors(
             &embedding,
             fixture.width,

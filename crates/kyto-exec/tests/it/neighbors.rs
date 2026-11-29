@@ -199,7 +199,7 @@ fn every_other_cell_when_n_neighbors_is_n_cells() {
 
 #[test]
 fn approximate_on_tiny_data_finds_every_neighbour() {
-    // Few rows: the index finds them all, or the row falls back to exact search.
+    // Few rows: at most 40 clusters, so every cluster is searched (the exact search).
     let values = embedding(40, 4, 5);
     let exact = nearest_neighbors(&values, 4, &params(6, None, Metric::Euclidean)).unwrap();
     for metric in [Metric::Euclidean, Metric::Cosine] {

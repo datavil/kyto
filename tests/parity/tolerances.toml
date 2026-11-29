@@ -139,7 +139,7 @@ task = "6.6"
 tests = ["crates/kyto-exec/tests/it/neighbors_parity.rs"]
 reason = "Lets two zero distances (duplicate cells) compare equal next to neighbors.distance."
 
-[neighbors.hnsw_recall]
+[neighbors.approximate_recall]
 value = 0.99
 kind = "floor"
 task = "6.6"
@@ -147,21 +147,21 @@ tests = [
     "crates/kyto-exec/tests/it/neighbors_parity.rs",
     "crates/kyto-exec/tests/it/neighbors_recall.rs",
 ]
-reason = "Approximate search against the exact graph (mean recall); 6.17's index: measured 0.99997 on pbmc3k, 0.99950 (generator at 50k: 0.99917) on 10.8's 50k data."
+reason = "Approximate search against the exact graph (mean recall). Cluster blocks (12.11, 40 probes), prototype: 1.0 on 10.8's 50k data, 0.9997 to 1.0 on 200k and 1M cells of the 1M embedding, 0.9999 on 17k bone-marrow cells; 6.17's HNSW gave 0.99950 at 50k."
 
-[neighbors.hnsw_lost_cells]
+[neighbors.approximate_lost_cells]
 value = 1e-3
 kind = "absolute"
 task = "6.17"
 tests = ["crates/kyto-exec/tests/it/neighbors_recall.rs"]
-reason = "Share of cells with recall below 0.5 against exact search (the reference share is 0); hnsw_rs lost 2.0% at 50k, 6.17's index 0 (minimum recall 0.857)."
+reason = "Share of cells with recall below 0.5 against exact search (the reference share is 0); hnsw_rs lost 2.0% at 50k, 6.17's HNSW 0 (minimum 0.857); 12.11's cluster blocks 0 on every set measured (minimum 0.5 on 17k bone-marrow cells, 0.857 to 1.0 on the synthetic sets)."
 
-[neighbors.hnsw_leiden_ari]
+[neighbors.approximate_leiden_ari]
 value = 0.999
 kind = "floor"
 task = "6.17"
 tests = ["crates/kyto-exec/tests/it/neighbors_recall.rs"]
-reason = "Leiden on the approximate graph against Leiden on the exact one; hnsw_rs gave 0.983 at 50k, 6.17's index 1.0 (and 1.0 on the 50k generator)."
+reason = "Leiden on the approximate graph against Leiden on the exact one; hnsw_rs gave 0.983 at 50k, 6.17's HNSW 1.0 (and 1.0 on the 50k generator); 12.11's cluster blocks: measured in `neighbors_recall.rs`."
 
 [neighbors.pipeline_overlap]
 value = 0.995

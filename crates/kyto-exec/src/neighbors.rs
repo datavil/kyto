@@ -9,9 +9,9 @@
 //! result is the brute-force search's ([`brute_force`]: blocks of [`QUERY_BLOCK`] query
 //! rows in parallel, each against tiles of [`POINT_TILE`] rows); since task 12.4 the
 //! CPU computes it by ranking only the candidates an `f32` matrix-product filter
-//! proves sufficient (`neighbors_exact.rs`), the same graph bit for bit. Approximate search ([`NeighborSearch::Approximate`]) takes candidates
-//! from an HNSW index (`neighbors_hnsw.rs`) and ranks them with the same exact
-//! distances. Rows are ranked by (distance, row position), so ties go to the earlier
+//! proves sufficient (`neighbors_exact.rs`), the same graph bit for bit. Approximate search ([`NeighborSearch::Approximate`], task 12.11)
+//! clusters the rows and searches each cluster's rows only against the clusters nearest
+//! to them, with the same filter and the same exact distances (`neighbors_clusters.rs`). Rows are ranked by (distance, row position), so ties go to the earlier
 //! cell, and every row's result is computed alone: the same graph on any thread count
 //! (R11). Euclidean distance is `sqrt` of the `f64` squared distance; cosine distance
 //! is `1 - dot / (|a| |b|)` in `f64`, clipped to `[0, 2]`, and 1 when either row is
@@ -35,9 +35,9 @@ use rayon::prelude::*;
 
 use crate::connectivities::ConnectivityGraph;
 use crate::kernels::Kernels;
+use crate::neighbors_clusters;
 use crate::neighbors_exact;
 use crate::neighbors_gpu;
-use crate::neighbors_hnsw;
 use crate::run_control::RunControl;
 
 /// Query rows a parallel task searches together (one cancellation check each).
@@ -305,7 +305,7 @@ pub(crate) fn search(
             None => neighbors_exact::exact(&space, k, control)?,
         },
         NeighborSearch::Approximate => {
-            neighbors_hnsw::approximate(&space, k, params.seed, control)?
+            neighbors_clusters::approximate(&space, k, params.seed, control)?
         }
     };
     Ok(space.graph(nearest, n_neighbors))

@@ -27,7 +27,7 @@
 //! into the gene table later steps read. `scale` (task 6.4) takes per-gene moments
 //! from one pass and z-scores the layer in its apply pass ([`ScaleStatistics`]).
 //! `neighbors` (task 6.6) searches the embedding of the `pca` below it, exactly or
-//! through an HNSW index, and leaves its distance graph and its UMAP connectivities
+//! by cluster blocks (task 12.11), and leaves its distance graph and its UMAP connectivities
 //! (task 6.7) as [`NeighborStatistics`] ([`nearest_neighbors`] runs the same search
 //! on any embedding, [`connectivities`] weights any neighbour graph). `leiden` and
 //! `louvain` (task 6.8) cluster the graph of the `neighbors` node below them
@@ -64,9 +64,9 @@ mod loess;
 mod memory_limit;
 mod metacells;
 mod neighbors;
+mod neighbors_clusters;
 mod neighbors_exact;
 mod neighbors_gpu;
-mod neighbors_hnsw;
 mod operator;
 mod pca;
 mod pca_dense;
@@ -109,7 +109,7 @@ pub use memory_limit::{
 };
 pub use metacells::{MetacellGrouping, MetacellStatistics, metacells};
 pub use neighbors::{NeighborGraph, NeighborStatistics, nearest_neighbors};
-pub use neighbors_hnsw::{HNSW_EF_CONSTRUCTION, HNSW_EF_SEARCH, HNSW_MAX_CONNECTIONS};
+pub use neighbors_clusters::{APPROXIMATE_PROBES, CLUSTER_ITERATIONS};
 pub use pca::PcaStatistics;
 pub use pipeline::{ExecuteOptions, Pipeline};
 pub use pipeline_block::PipelineBlock;

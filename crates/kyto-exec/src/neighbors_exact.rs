@@ -18,7 +18,7 @@
 //! `f32` precision) and a query whose candidates pass [`CANDIDATE_LIMIT`] (heavily tied
 //! data) are searched again against every row ([`search_row`]); embeddings whose
 //! squared norms could overflow `f32` are searched by brute force throughout.
-//! Does not: approximate search (`neighbors_hnsw.rs`), the GPU path (`neighbors_gpu.rs`),
+//! Does not: approximate search (`neighbors_clusters.rs`, which reuses this filter), the GPU path (`neighbors_gpu.rs`),
 //! or the graph's CSR layout (`neighbors.rs`).
 
 use kyto_error::KytoError;
@@ -87,19 +87,19 @@ pub(crate) fn exact(
 /// Cosine: row `fl32(x / |x|)` (zero rows stay zero, so their keys are exactly 1, as
 /// the brute-force key is), key `clip(1 - fl32(q.p), 0, 2)`: within `(w + 5) u` of the
 /// exact key; slack `2 (w + 8) u` plus the same underflow term.
-struct Prepared {
-    metric: Metric,
-    width: usize,
-    rows: Vec<f32>,
+pub(crate) struct Prepared {
+    pub(crate) metric: Metric,
+    pub(crate) width: usize,
+    pub(crate) rows: Vec<f32>,
     /// Each row's `fl32(|a~|^2)` (Euclidean; empty for cosine).
-    offsets: Vec<f32>,
+    pub(crate) offsets: Vec<f32>,
     /// Each row's slack `E_q`.
-    slack: Vec<f64>,
+    pub(crate) slack: Vec<f64>,
 }
 
 impl Prepared {
     /// The filter's rows, or `None` when a row norm is too large for `f32` keys.
-    fn new(space: &Space<'_>) -> Option<Self> {
+    pub(crate) fn new(space: &Space<'_>) -> Option<Self> {
         let width = space.width();
         let n = space.n_rows();
         let points = space.rows();
@@ -181,7 +181,7 @@ impl Prepared {
 
 /// One query's filter state: its `k` smallest approximate keys, its threshold (the
 /// `k`-th plus twice its slack, rounded up to `f32`) and its candidates.
-struct Query {
+pub(crate) struct Query {
     k: usize,
     slack: f64,
     smallest: Vec<f32>,
@@ -194,7 +194,7 @@ struct Query {
 }
 
 impl Query {
-    fn new(k: usize, slack: f64) -> Self {
+    pub(crate) fn new(k: usize, slack: f64) -> Self {
         Self {
             k,
             slack,
@@ -285,19 +285,15 @@ fn search_block(
         {
             // The dot products become approximate keys in place, then are scanned.
             match prepared.metric {
-                Metric::Euclidean => {
-                    let offset = prepared.offsets[query];
-                    for (key, &other) in keys.iter_mut().zip(&prepared.offsets[start..end]) {
-                        *key = (offset + other) - 2.0 * *key;
-                    }
-                }
-                Metric::Cosine => {
-                    for key in keys.iter_mut() {
-                        *key = (1.0 - *key).clamp(0.0, 2.0);
-                    }
-                }
+                Metric::Euclidean => approximate_keys(
+                    Metric::Euclidean,
+                    prepared.offsets[query],
+                    &prepared.offsets[start..end],
+                    keys,
+                ),
+                Metric::Cosine => approximate_keys(Metric::Cosine, 0.0, &[], keys),
             }
-            scan(state, keys, start, query);
+            scan(state, keys, start, query, |row| row as u32);
         }
     }
     for ((query, state), out) in queries.zip(states).zip(out.chunks_exact_mut(k)) {
@@ -306,18 +302,45 @@ fn search_block(
     }
 }
 
-/// Offer `query`'s state every row of `keys` (rows `start..`) at most its threshold,
-/// except the query itself. Most chunks hold none, so each chunk is first tested whole
-/// against the threshold it starts with (the threshold only falls).
+/// Turn the dot products `keys` of one query with a tile of rows into approximate keys,
+/// in place: `(offset + offsets[j]) - 2 keys[j]` (Euclidean, `offset` the query's) or
+/// `clip(1 - keys[j], 0, 2)` (cosine; `offset` and `offsets` unused).
 #[inline]
-fn scan(state: &mut Query, keys: &[f32], start: usize, query: usize) {
+pub(crate) fn approximate_keys(metric: Metric, offset: f32, offsets: &[f32], keys: &mut [f32]) {
+    match metric {
+        Metric::Euclidean => {
+            for (key, &other) in keys.iter_mut().zip(offsets) {
+                *key = (offset + other) - 2.0 * *key;
+            }
+        }
+        Metric::Cosine => {
+            for key in keys.iter_mut() {
+                *key = (1.0 - *key).clamp(0.0, 2.0);
+            }
+        }
+    }
+}
+
+/// Offer `query`'s state every row of `keys` (positions `start..`) at most its
+/// threshold, except the query's own position `query`; `row_of` names the row a
+/// position holds (the identity here, the cluster order in `neighbors_clusters.rs`).
+/// Most chunks hold none, so each chunk is first tested whole against the threshold it
+/// starts with (the threshold only falls).
+#[inline]
+pub(crate) fn scan(
+    state: &mut Query,
+    keys: &[f32],
+    start: usize,
+    query: usize,
+    row_of: impl Fn(usize) -> u32,
+) {
     const CHUNK: usize = 16;
     let (chunks, tail) = keys.as_chunks::<CHUNK>();
     let offer_from = |state: &mut Query, first: usize, block: &[f32]| {
         for (offset, &key) in block.iter().enumerate() {
-            let row = first + offset;
-            if key <= state.threshold && row != query {
-                state.offer(key, row as u32);
+            let position = first + offset;
+            if key <= state.threshold && position != query {
+                state.offer(key, row_of(position));
             }
         }
     };
@@ -335,7 +358,7 @@ fn scan(state: &mut Query, keys: &[f32], start: usize, query: usize) {
 
 /// The `k` nearest of a query's candidates by their exact keys, or `None` if the query
 /// overflowed or a candidate breaks the slack (module doc).
-fn rank(space: &Space<'_>, k: usize, query: usize, state: &Query) -> Option<Nearest> {
+pub(crate) fn rank(space: &Space<'_>, k: usize, query: usize, state: &Query) -> Option<Nearest> {
     if state.overflowed {
         return None;
     }

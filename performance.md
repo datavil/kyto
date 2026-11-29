@@ -1902,6 +1902,234 @@ threads (unchanged; it keeps its sequential fold).
   the parallel fold 7 ms, labels 3 ms, the t-test 2.5 ms, `scan` 3 ms. The reader is now the
   critical path on every thread count.
 
+## Neighbours by cluster blocks (task 12.11)
+
+### Measurements (phase 1, Nov 29, 2026)
+
+Prototype: NumPy with Accelerate, `kyto-12-11/proto/f_proto.py` on the ZKT7 volume (output
+in `kyto-12-11/out-*.json`). Lloyd's k-means with `ceil(sqrt(n))` clusters, 10 iterations,
+seeded initial rows, `f32` products for the assignment. Then, for 30 to 60 sampled clusters
+(each a whole query block), the exact 14 nearest other rows by brute force, against which both
+variants are scored. Data: the 50k suite `X_pca`, the first 200k and all 997,730 cells of the
+1M run's `X_pca` (`out-exact-124.kyto`), and one real set: the clustering tutorial's 17,041
+bone-marrow cells (scanpy's 50-component `X_pca`). **The 50k and 1M data are synthetic: 8
+clusters of near-Gaussian cells in 50 dimensions** (`make_data.py`). **The machine was heavily
+loaded** (1-minute load average 10 to 49, other sessions building), so no wall-clock time below
+is a benchmark. Times for the search are estimated from the rows compared and 12.4's
+quiet-machine rate per pair (0.40 ns on 1 thread and 0.108 ns on 10 at 50k, 0.0845 ns on 10
+at 1M).
+
+**Exact variant.** A query skips cluster C only when a proven lower bound on its distance to
+every row of C exceeds its `k`-th distance: the ball bound `|q - c_C| - r_C` (`r_C` the
+cluster's largest distance to its centre) or the Voronoi bound
+`(|q - c_C|² - |q - c_A|²) / (2 |c_A - c_C|)` (A the query's own centre). "Ideal" uses the
+true `k`-th distance. "Realistic" uses the upper bound a search would have after the query's
+own cluster and the three nearest. A block must compare every row of every cluster that
+any of its queries needs.
+
+| Data | Clusters | Rows a block compares: ideal | realistic | blocks of 64 queries, realistic | one query alone, ideal |
+|---|---|---|---|---|---|
+| 50k suite (synthetic) | 224 | 79% | 85% | 64% | 21% |
+| 200k of 1M (synthetic) | 448 | 70% | 78% | 54% (ideal) | 17% |
+| 1M (synthetic) | 999 | 74% | 82% | 50% | 16% |
+| 17k bone marrow (real) | 131 | 61% | 62% | 51% | 31% |
+
+The Voronoi bound adds almost nothing to the ball bound (79.1% and 79.1% at 50k). The cause
+is that in 50 PCs a cell's `k`-th neighbour lies about as far away as its own cluster's
+centre (50k: median `k`-th distance 6.8, median distance to the centre 6.3, cluster radii 8
+to 11). So a bound built on centres and radii proves little. Even one query alone, which the
+matrix unit cannot use, must compare 16 to 31% of the rows. Block-sized queries, which it
+can use, must compare 50 to 85%.
+
+**Approximate variant.** Each query lists its P nearest centres. A block (one cluster's cells)
+compares the union of its queries' lists. A per-block list (the P clusters nearest the
+block's centre) fails badly: 1M, P = 40, mean recall 0.77, minimum 0. The union is what works.
+Recall is against exact, with the share of rows compared:
+
+| Data | P | Mean recall | Minimum | Cells below 0.5 | below 0.9 | Rows compared |
+|---|---|---|---|---|---|---|
+| 50k suite | 10 | 0.9999 | 0.857 | 0 | 1 of 14,186 | 12.4% |
+| 50k suite | 20 | 1.0 | 1.0 | 0 | 0 | 12.5% |
+| 50k suite | 40 | 1.0 | 1.0 | 0 | 0 | 58.4% |
+| 200k of 1M | 20 | 0.99995 | 0.857 | 0 | 1 of 18,857 | 12.5% |
+| 200k of 1M | 40 | 1.0 | 1.0 | 0 | 0 | 12.5% |
+| 1M | 10 | 0.9971 | 0.714 | 0 | 120 of 28,311 | 11.8% |
+| 1M | 20 | 0.9997 | 0.857 | 0 | 4 | 12.3% |
+| 1M | 40 | 1.0 | 1.0 | 0 | 0 | 12.5% |
+| 17k bone marrow | 10 | 0.9987 | 0.429 | 1 of 7,245 | 14 | 21.6% |
+| 17k bone marrow | 20 | 0.9998 | 0.429 | 1 | 4 | 32.7% |
+| 17k bone marrow | 40 | 0.9999 | 0.5 | 0 | 2 | 49.9% |
+
+On the synthetic data, 12.5% is one of the 8 generated clusters: each query's nearest centres
+fill its own Gaussian cluster, and nothing smaller holds its neighbours. That is about 8x fewer
+pairs than exact search at 200k and 1M, and the factor is a property of the generator, not of
+the method. On the real set, P = 10 and 20 leave one cell at 0.43 (12.5's floor: no cell below
+0.5). P = 40 passes, but compares half the rows at that size.
+
+**The clustering step.** At 1M, 10 Lloyd iterations took 21 s in NumPy under load: 2.0 s an
+iteration, most of it the `bincount` centroid sums and the `argmin`, not the 1e11-flop product.
+200k: 0.38 s an iteration. 50k: 0.03 s. The same work in Rust estimates at 0.1 to 0.3 s an
+iteration at 1M on 10 threads. Clusters at 1M hold 392 to 1,946 cells (median 984), with none
+empty.
+
+**R11 for the clustering.** It can be bit-identical on any thread count:
+- The initial rows come from the seed (R7).
+- Each assignment is decided the way 12.4 decides neighbours: an `f32` product filter, then the
+  `f64` distance to the candidate centres, ties broken by centre index. So it does not depend
+  on the BLAS's summation order.
+- Each centre's sum is in `f64` over its rows in row order. Clusters run in parallel, but each
+  sum is sequential.
+- The iteration count is fixed.
+
+For the exact variant this would not even matter, because the clustering only decides speed.
+For the approximate variant it decides the graph, so it must hold.
+
+### Options
+
+| # | Option | Expected gain | Accuracy and R11 |
+|---|---|---|---|
+| A | **Exact variant** inside `search="exact"`: blocks by cluster, clusters skipped by the ball and Voronoi bounds, survivors through 12.4's filter and re-rank. | Measured shares give 1.2 to 2x fewer pairs (blocks of 64 at best), against extra costs: the clustering, smaller products, and a block's queries checked against every centre. Net about 1.0 to 1.5x on this data. | Bit-identical (the bound only removes rows that cannot be neighbours, and 12.4's threshold over the rest is unchanged), but the gain does not justify the code. **Not proposed.** |
+| B | **Approximate variant, P = 40, behind `search="approximate"`** (replacing HNSW). | 1M: 12.5% of the pairs, so about 10.5 s of products and scans. Add 2 to 3 s of clustering and 1 to 2 s of query-to-centre lists: **about 14 to 16 s against exact's 84 s and HNSW's 573 s** (10 threads). 50k (58% of pairs at P = 40, plus clustering): about 0.6 s on 1 thread, 0.22 s on 4, 0.17 s on 10, against HNSW's 8.1 / 5.6 / 5.2 s and exact's 0.99 / 0.37 / 0.27 s. | An algorithm change, but in the approximate search only, which already deviates from scanpy (6.17). Recall at P = 40 meets 12.5's floors on all four sets above (mean 0.9999 to 1.0, no cell below 0.5). Leiden ARI ≥ 0.999 is still to be checked at implementation. Every written distance stays the exact `f64` key. R11: deterministic clustering (above), lists ranked by (`f64` key, cluster), blocks fixed by the clustering, and the final rank by (key, row). |
+| C | The same as B, as a new value `search="clustered"`, keeping HNSW. | As B. | As B. Two approximate searches, one of which loses everywhere, is surface with no use. **Not proposed.** |
+| D | P adaptive, for example every centre within (1 + ε) of the nearest. | Maybe P = 40's recall for fewer rows on real data. | Unmeasured, more to explain. Kept back. |
+
+### Recommendation
+
+**B: the approximate variant with P = 40 replaces HNSW behind `search="approximate"`.
+`search="exact"` stays the default, unchanged.**
+
+- **Why not exact.** On every set measured, the centre-and-radius bound proves too little. A
+  cell's neighbours are about as far away as its cluster's centre in 50 dimensions, so a block
+  still compares 50 to 85% of the rows. That is not worth a second exact code path next to
+  12.4's.
+- **Why replace HNSW.** B is faster than HNSW at every size: about 35x at 1M and about 30x at
+  50k. It is also simpler: no graph, no sequential build, and the same kernels as exact search.
+  Its recall at P = 40 is at least HNSW's on the sets measured (HNSW at 50k: mean 0.9995,
+  minimum 0.857). `neighbors_hnsw.rs` and its tests go. 6.17's lost-cell checks and the recall
+  test carry over to the new search. The `deviations.md` row for approximate search is
+  updated (it changes from HNSW to cluster blocks).
+- **What it does not change.** The default exact run (the 1M benchmark's 84 s) is not touched.
+  The gain at 1M is for `search="approximate"`, which goes from slowest to fastest. The
+  `neighbors` docstring keeps its advice on when to choose it, with the new numbers. Its
+  `seed` now seeds the clustering.
+- **The caveat.** The 8x at 1M comes from synthetic data with 8 Gaussian clusters. On real
+  data, the share of rows at P = 40 is unknown at 1M: 50% at 17k, probably smaller at 1M,
+  since the centres multiply with `sqrt(n)` while P stays fixed. Recall on real data was
+  measured only at 17k.
+
+### Proposed stop condition
+
+- **Accuracy (all must hold, or B is not taken):**
+  - Recall against exact on the 50k suite, the 200k slice and the 17k bone-marrow set: mean
+    ≥ 0.99 and no cell below 0.5.
+  - Leiden ARI ≥ 0.999 against the exact graph's labels on the 50k suite.
+  - The graph is byte-identical on 1, 4 and 10 threads (SHA-256, as 12.5).
+- **Targets (search step of the 12.1 benchmark):**
+
+  | Size | 1 thread | 4 threads | 10 threads |
+  |---|---|---|---|
+  | 50k | ≤ 0.8 s | ≤ 0.30 s | ≤ 0.25 s |
+  | 1M | - | - | ≤ 25 s |
+
+  At 50k, every target is at most exact search's time. At 1M, against 573 s for HNSW and 84 s
+  for exact.
+- **Time box:** 1.5 working days. If recall misses the floors at P = 40, stop and report: no
+  larger P, and no other approximation without approval.
+
+### Decision (the user, Nov 29, 2026)
+
+B, "Replace HNSW (Recommended)", with the stop condition above. After the 50k targets on 1 and
+4 threads missed (below), the user chose to land it as is: approximate search goes from
+HNSW's 573 s to about 16 s at 1M, and is about as fast as exact search at 50k, where exact
+stays the default.
+
+### Result (phase 3, Nov 29, 2026)
+
+`neighbors_clusters.rs` replaces `neighbors_hnsw.rs` behind `search="approximate"`, with
+40 probes (`APPROXIMATE_PROBES`) and at most 10 Lloyd rounds (`CLUSTER_ITERATIONS`). It reuses
+12.4's filter: `neighbors_exact.rs` now exposes `Prepared`, `Query`, `rank`, and its key
+conversion and scan, the scan taking the row each position holds. The exact path computes
+what it did before. Each row gets the exact `k` nearest among the rows its cluster searches. A
+row whose cluster searches fewer than `k` other rows, or whose filter fails a guard, is
+searched against every row. With 40 non-empty clusters or fewer (about 1,600 cells), every
+cluster is searched, so the result is exact search's.
+
+**Accuracy** (`kyto-12-11/proto/check_1211.py`, against `search="exact"`, release extension):
+
+| Data | Mean recall | Minimum | Cells below 0.5 | below 0.9 | SHA-256 on 1, 4, 10 threads |
+|---|---|---|---|---|---|
+| 50k suite, Euclidean | 1.0 | 1.0 | 0 | 0 | one digest |
+| 50k suite, cosine | 1.0 | 1.0 | 0 | 0 | one digest |
+| 200k of the 1M embedding | 1.0 | 1.0 | 0 | 0 | one digest |
+| 17,041 bone-marrow cells (real) | 0.99995 | 0.786 | 0 | 2 | one digest |
+| pbmc3k (`neighbors_parity.rs`) | 0.99997 | - | - | - | 1 = all threads |
+| 6.17's generator, 3k and 50k (`neighbors_recall.rs`) | 1.0 | 1.0 | 0 | - | 1 = all threads |
+
+Leiden ARI against exact search: 1.0 on the 50k suite data (8 clusters both), and 1.0 on the 6.17
+generator at 3,000 and at 50,000 cells.
+
+**Bug hunt** (a bug-hunter sub agent, a fuzz run of 1,100 combinations):
+- The combinations crossed n from 2 to 4,000 (around the 1,600-row edge), widths 1 to 50, both
+  metrics, `k` from 1 to `n - 1`, and ten kinds of data: ties, duplicates, rows equal to their
+  centre, half the rows identical, zero rows, offsets of 1e6, and scales from 1e-30 to 1e12.
+- It checked each result on 1, 2, 3 and 8 threads against a brute-force reference over the
+  searched clusters, and against exact search where that is the claim. No difference, no panic.
+- Its notes, not bugs:
+  - A row past the candidate limit (cosine zero rows, mass duplicates) is searched against
+    every row, which is slow on such data but never wrong.
+  - The cluster-ordered rows now go before the result is copied back to row order (200 MB
+    less at the peak at 1M).
+
+**Time** (`kyto-12-11/proto/time_12_11.sh` on the ZKT7 volume, at `fba6280` plus this change,
+release extension). At 50k: the neighbours step of the 12.1 benchmark (`kyto_steps.py`, the
+`neighbors` prefix's median minus the `pca` prefix's, 3 runs each, fresh processes), with
+approximate and exact search interleaved run by run. At 1M: one `run_kyto_timed.py` run, with
+provenance timings. Before each run, a gate waited until no other session's test, `rustc`,
+`cargo` or `nextest` was running and the 1-minute load average was under 4. The load logged
+before the runs was 2.2 to 2.7. A first window, Nov 29, 11:55, was discarded: 12.9's gate ran
+through it, at a load of up to 35.
+
+| Neighbours step, 50k | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| approximate, HNSW (12.5) | 8.09 s | 5.56 s | 5.21 s |
+| **approximate, cluster blocks** | **0.977 s** | **0.323 s** | **0.222 s** |
+| exact (same runs, interleaved) | 1.010 s | 0.342 s | 0.245 s |
+| target | 0.8 s | 0.30 s | 0.25 s |
+| peak RSS through neighbours, approximate / exact | 634 / 620 MB | 880 / 912 MB | 891 / 893 MB |
+| scanpy (pynndescent, recall 0.889) | 0.93 s | 0.42 s | 0.33 s |
+
+| 1M cells, 10 threads, approximate workflow | Time |
+|---|---|
+| **neighbours** | **13.8 s** (exact 84.4 s, HNSW 573 s) |
+| HVG / PCA / Leiden / UMAP | 9.3 / 12.7 / 6.6 / 61.8 s |
+| whole run | 116.7 s, peak RSS 6,284 MB |
+
+**Where the time goes** (stage timers in a scratch build, now removed; search core only, not the
+embedding read; load average 4 to 5, so not the quiet benchmark):
+
+| Size, threads | k-means | probe lists | search | total | exact (12.4) |
+|---|---|---|---|---|---|
+| 50k, 1 | 0.12-0.14 s | 0.07-0.08 s | 0.73-0.81 s | 0.92-1.04 s | 0.99 s |
+| 50k, 4 | 0.05 s | 0.02 s | 0.31 s | 0.38 s | 0.37 s |
+| 50k, 10 | 0.03 s | 0.01 s | 0.19 s | 0.23 s | 0.27 s |
+| 1M, 10 | 2.05 s | 0.63 s | 13.4 s | 16.1 s | 84.4 s |
+
+- **1M: met.** The neighbours step took 13.8 s against the 25 s target: 6.1x faster than exact
+  search and 42x faster than HNSW.
+- **50k on 1 and 4 threads: missed** (0.977 s against 0.8, and 0.323 s against 0.30). That is 3
+  to 6% under exact search's time in the same runs.
+  At 50k there are 224 clusters, so the union of 40 probes covers 55% of the rows, and the
+  search costs in proportion to the pairs it compares. Two attempts that did not help, now
+  reverted: merging the searched clusters into longer runs of rows (tiles across clusters),
+  and numbering clusters along the first component so that near clusters are neighbours.
+  One that did help, kept: computing each row's centre keys once and taking the `P`-th by a
+  selection rather than a 40-slot insertion list (k-means and lists 0.42 s to 0.19 s on 1 thread).
+  Only a smaller `P` at small `n` (or one that grows with `n`) would do better, and that was not
+  approved.
+- **50k on 10 threads: met** (0.222 s against 0.25 s), 9% under exact search. Approximate search is
+  now faster than scanpy's pynndescent on 4 and 10 threads, and about as fast on 1, with a recall
+  of 1.0 against pynndescent's 0.889 on this data.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

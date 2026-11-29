@@ -106,8 +106,8 @@ pub const WGPU_KERNELS: &[&str] = &[
     "neighbors",
 ];
 
-/// The operation of a `neighbors` step with `search="approximate"` (the HNSW index,
-/// 6.17): no GPU has a kernel for it, so `auto` keeps it on the CPU and a named GPU
+/// The operation of a `neighbors` step with `search="approximate"` (cluster blocks,
+/// 12.11): no GPU has a kernel for it, so `auto` keeps it on the CPU and a named GPU
 /// refuses it (`KY-E501`). Exact search is `neighbors`.
 pub const APPROXIMATE_NEIGHBORS: &str = "neighbors(search=approximate)";
 

@@ -6,12 +6,13 @@
 //! 0.97 in every component) with centres about 15.4 apart. The generator here draws
 //! that shape from a seed: centre `j` at [`SEPARATION`] on axis `j` (15.4 apart), noise
 //! [`SPREAD`] in all 50 components. On it, the earlier HNSW (`hnsw_rs`) left 1.3% of
-//! 30,000 cells and 1.1% of 50,000 at recall 0, as on the real 50k data (2.0%); the
-//! index of `neighbors_hnsw.rs` leaves none. The suite runs a smaller atlas of the same
+//! 30,000 cells and 1.1% of 50,000 at recall 0, as on the real 50k data (2.0%); 6.17's
+//! own HNSW left none, nor does 12.11's cluster-block search (`neighbors_clusters.rs`),
+//! which replaced it. The suite runs a smaller atlas of the same
 //! structure; the ignored test runs 50,000 cells (`cargo test --release`).
 //! Checked against kyto's exact search: the share of cells with recall below 0.5
-//! (`neighbors.hnsw_lost_cells`), the mean recall (`neighbors.hnsw_recall`), and the
-//! adjusted Rand index of Leiden on both graphs (`neighbors.hnsw_leiden_ari`); and the
+//! (`neighbors.approximate_lost_cells`), the mean recall (`neighbors.approximate_recall`), and the
+//! adjusted Rand index of Leiden on both graphs (`neighbors.approximate_leiden_ari`); and the
 //! approximate graph is the same on 1 and all threads (R11). Measured values are
 //! printed with `--nocapture`.
 
@@ -142,7 +143,7 @@ fn check(n_cells: usize) {
     });
     assert_eq!(
         approximate, one_thread,
-        "{n_cells} cells: HNSW at 1 and {all} threads"
+        "{n_cells} cells: approximate at 1 and {all} threads"
     );
 
     let recalls = recalls(&approximate, &exact);
@@ -160,27 +161,27 @@ fn check(n_cells: usize) {
         recalls.iter().copied().fold(1.0, f64::min),
     );
     assert!(
-        lost_share < tolerance("neighbors.hnsw_lost_cells"),
+        lost_share < tolerance("neighbors.approximate_lost_cells"),
         "{n_cells} cells: {lost} with recall below 0.5"
     );
     assert!(
-        mean >= tolerance("neighbors.hnsw_recall"),
+        mean >= tolerance("neighbors.approximate_recall"),
         "{n_cells} cells: mean recall {mean}"
     );
     assert!(
-        agreement >= tolerance("neighbors.hnsw_leiden_ari"),
+        agreement >= tolerance("neighbors.approximate_leiden_ari"),
         "{n_cells} cells: Leiden ARI {agreement}"
     );
 }
 
 #[test]
-fn hnsw_loses_no_cells_on_clustered_data() {
+fn approximate_loses_no_cells_on_clustered_data() {
     check(3_000);
 }
 
 #[test]
 #[ignore = "50k cells: run in release (`cargo test --release -p kyto-exec --test it -- neighbors_recall:: --ignored --nocapture`)"]
-fn hnsw_loses_no_cells_at_50k() {
+fn approximate_loses_no_cells_at_50k() {
     check(50_000);
 }
 
