@@ -20,6 +20,7 @@ mod remote_storage;
 mod round_trip;
 mod store_writer;
 mod store_writer_kill;
+mod table_column;
 mod table_format;
 mod table_round_trip;
 mod tile_reader;

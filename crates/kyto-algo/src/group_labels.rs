@@ -1,8 +1,8 @@
 //! The group label of each cell of a stream's blocks (task 6.10's `groupby`).
 //!
 //! Does: give each row of a [`PipelineBlock`] its `groupby` value as text, from the
-//! block's computed columns (`with_cells`) or else the stored cell table (read once,
-//! at the rows' table positions); a null value is `None` (no group). Labels get small
+//! block's computed columns (`with_cells`) or else the stored cell table's column (read
+//! once, only that column, at the rows' table positions); a null value is `None` (no group). Labels get small
 //! codes in the order first seen ([`LabelCodes`]). Labels sort as scanpy orders its
 //! categories ([`GroupColumn::compare`]): an `Enum` column in its category order, a
 //! numeric one by value, any other as text.
@@ -14,15 +14,17 @@ use std::path::Path;
 
 use kyto_error::KytoError;
 use kyto_exec::PipelineBlock;
-use kyto_store::{TableAxis, read_table};
-use polars::prelude::{DataFrame, DataType, IdxCa, IdxSize};
+use kyto_store::{TableAxis, read_table_column};
+use polars::prelude::{Column, DataType, IdxCa, IdxSize, StringChunked};
 
-/// The `groupby` cell column of one run and, once needed, the stored cell table.
+/// The `groupby` cell column of one run and, once needed, its stored values.
 #[derive(Debug)]
 pub(crate) struct GroupColumn {
     name: String,
     store: String,
-    stored: Option<DataFrame>,
+    /// The store's cell count (`schema.json`), the stored column's length.
+    n_stored_cells: u64,
+    stored: Option<Column>,
     order: LabelOrder,
 }
 
@@ -39,11 +41,13 @@ enum LabelOrder {
 }
 
 impl GroupColumn {
-    /// The column `name` of the cells of the store at `store`.
-    pub(crate) fn new(name: &str, store: &str) -> Self {
+    /// The column `name` of the cells of the store at `store`, which holds
+    /// `n_stored_cells` cells.
+    pub(crate) fn new(name: &str, store: &str, n_stored_cells: u64) -> Self {
         Self {
             name: name.to_owned(),
             store: store.to_owned(),
+            n_stored_cells,
             stored: None,
             order: LabelOrder::Text,
         }
@@ -75,19 +79,22 @@ impl GroupColumn {
         }
     }
 
-    /// The label of each row of `block` (`None` for a null value).
+    /// The label of each row of `block` (null for no value), as one text column (no
+    /// `String` per cell, task 12.9).
     ///
     /// # Errors
-    /// As [`read_table`]; `KY-E113` if the column cannot be read or cast to text.
-    pub(crate) fn labels(
-        &mut self,
-        block: &PipelineBlock,
-    ) -> Result<Vec<Option<String>>, KytoError> {
+    /// As [`read_table_column`]; `KY-E113` if the column cannot be read or cast to text.
+    pub(crate) fn labels(&mut self, block: &PipelineBlock) -> Result<StringChunked, KytoError> {
         let series = if let Ok(column) = block.columns.column(&self.name) {
             column.as_materialized_series().clone()
         } else {
             if self.stored.is_none() {
-                self.stored = Some(read_table(Path::new(&self.store), TableAxis::Cells)?);
+                self.stored = Some(read_table_column(
+                    Path::new(&self.store),
+                    TableAxis::Cells,
+                    &self.name,
+                    self.n_stored_cells,
+                )?);
             }
             let positions = block
                 .cells
@@ -96,13 +103,11 @@ impl GroupColumn {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| self.corrupt("a cell position is beyond Polars' index".to_owned()))?;
             let positions = IdxCa::from_vec("cells".into(), positions);
-            let table = self.stored.as_ref().map_or_else(
-                || Err(self.corrupt("the cell table was not read".to_owned())),
+            let column = self.stored.as_ref().map_or_else(
+                || Err(self.corrupt("the cell column was not read".to_owned())),
                 Ok,
             )?;
-            table
-                .column(&self.name)
-                .map_err(|error| self.corrupt(error.to_string()))?
+            column
                 .as_materialized_series()
                 .take(&positions)
                 .map_err(|error| self.corrupt(error.to_string()))?
@@ -122,11 +127,10 @@ impl GroupColumn {
         let text = series
             .cast(&DataType::String)
             .map_err(|error| self.corrupt(error.to_string()))?;
-        let text = text
+        let labels = text
             .str()
-            .map_err(|error| self.corrupt(error.to_string()))?;
-        let labels: Vec<Option<String>> =
-            text.iter().map(|value| value.map(str::to_owned)).collect();
+            .map_err(|error| self.corrupt(error.to_string()))?
+            .clone();
         if labels.len() != block.cells.len() {
             return Err(self.corrupt(format!(
                 "column '{}' has {} values for a block of {} cells",

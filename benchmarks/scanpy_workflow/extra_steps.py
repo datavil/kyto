@@ -16,7 +16,9 @@ Usage::
   labels, which are the same partition: ARI 1.0): kyto
   ``scan(KYTO_OUT).rank_genes_groups(..., layer="log1p").collect()``, scanpy
   ``tl.rank_genes_groups`` then ``get.rank_genes_groups_df`` (the same table). scanpy is
-  timed after its read and after one warm-up call in the same process (numba).
+  timed after its read and after one warm-up call in the same process (numba); kyto after
+  ``import polars``, which its binding otherwise does inside the first call (0.055 s with
+  cached bytecode, 0.4 s without; neither side's clock holds an import, task 12.9).
 - ``metacells``: kyto's opt-in ``metacells`` (6.16) on ``X_pca``, ``n / 200`` metacells,
   3 epochs, streamed to nowhere; scanpy has no such step.
 
@@ -105,7 +107,13 @@ def child(task: str, threads: int, paths: list[str]) -> dict[str, Any]:
         seconds = time.perf_counter() - start
         extra["n_cells"] = int(annotated.n_obs)
     elif task.startswith("kyto_rank:"):
+        import importlib
+
         import kyto as ky
+
+        importlib.import_module(
+            "polars"
+        )  # loaded before the clock, as scanpy's imports are
 
         method = task.split(":", 1)[1]
         start = time.perf_counter()
@@ -187,6 +195,12 @@ def measure(task: str, threads: int, paths: list[str], repeats: int) -> dict[str
 
 def main() -> None:
     """Parse the mode and print one JSON line per measurement."""
+    if sys.dont_write_bytecode:
+        print(
+            "warning: PYTHONDONTWRITEBYTECODE is set; every fresh process compiles its "
+            "imports from source (unset it to time scanpy's side and kyto's first imports)",
+            file=sys.stderr,
+        )
     if sys.argv[1:2] == ["--child"]:
         result = child(sys.argv[2], int(sys.argv[3]), sys.argv[4:])
         print(json.dumps(result))

@@ -181,7 +181,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5, 12.6, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5, 12.6, 12.9, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -202,12 +202,9 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
   - Hotspots (12.1 profile, Nov 28): the export uses 0.15 CPU s of its about 0.6 s: `pwrite` 21.6%, re-reading the written store (`LayerReader::read_parts_of` 13.0%, zstd 8.9%), `close` 11.9%; it waits on serial, uncompressed writes more than it computes.
   - Depends: 12.1 (first pass)
   - Done when: as 12.4.
-- [ ] **12.9 `rank_genes_groups`, t-test.** 0.23 / 0.07 s (3.3x slower), the same at every thread count; Wilcoxon is already faster than scanpy.
-  - Hotspots (12.1 profile, Nov 28): `read` syscalls 26.6% (reading the layer), `GroupMoments::add_cell` 5.5%; the step is I/O and single-threaded, not arithmetic.
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4, with the 10.2 tolerances unchanged.
 - [ ] **12.10 Preprocessing on one thread.** On one thread QC + filters take 0.88 / 0.41 s (2.2x), HVG 1.67 / 0.53 s (3.1x) and PCA 2.91 / 1.91 s (1.5x); from 4 threads up all three are faster than scanpy. Carries 5.22 and 5.23.
   - Hotspots (12.1 profile, Nov 28, 1 thread): tile decode (`ZSTD_decompressSequences`) 21.1%, `PcaAccumulator::fold_rows` closures 25.1% (f64 accumulation), `GeneSelection::apply` 6.8%, `Kernels::log1p` 6.4%, `cell_block::check_parts` 5.6%.
+  - Carried over from 12.9 (Nov 29, 2026, its option F; the user: "Land, 1 thread to 12.10"): 12.9 missed its 1-thread target (0.103 s against 0.090 s; scanpy 0.079 s) because on one thread the t-test's time is set by reading its layer: per call at 50k, zstd 75 ms, one file open per tile read (`__open`) 20 ms, the tile join (`memmove`) 15 ms, `check_tile_rows` 7 ms, `BlockPick::position` 5 ms; `scan`'s `read_symbols` adds 6 ms. Shared store code, so left here.
   - Depends: 12.1 (first pass)
   - Done when: as 12.4, without losing the 4 and 10 thread times.
 - [ ] **12.11 Neighbours by cluster blocks on the matrix unit.** 12.5's option F (`performance.md`, "Approximate neighbours (task 12.5)"). Cluster the embedding into about √n clusters (Lloyd's, its distances on 12.4's `f32` product). Then search each cluster's cells, as one query block, against the cells of the clusters nearest to it, with 12.4's `f32` product filter and exact `f64` re-rank. Estimate: about 2e12 flops at 1M cells with 20 clusters probed, so seconds at 1M (exact search 84 s, HNSW 573 s at 10 threads), and below exact search at 50k too. Two variants, to choose in the strategy: **exact**, where a cluster is skipped only when a triangle-inequality bound (distance to the centroid minus the cluster's radius) proves it holds no neighbour, so the graph is 12.4's bit for bit, and it can replace exact search's brute force; or **approximate**, with a fixed number of clusters probed, which needs recall against exact as 12.5's floors (mean ≥ 0.99, no cell below 0.5, Leiden ARI ≥ 0.999) and a `deviations.md` row. Which variant, and whether `search` gets a new value or this replaces the internals of `exact` or `approximate`, is decided with the user in the strategy. (added Nov 28, 2026, at the user's request, from 12.5)

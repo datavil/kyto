@@ -79,7 +79,10 @@ pub(crate) fn check_table(
 }
 
 /// Check the name and dtype of a non-ID column. Returns `(problem, accepted)`.
-fn check_column(column: &Column, plain_strings: PlainStrings) -> Result<(), (String, String)> {
+pub(crate) fn check_column(
+    column: &Column,
+    plain_strings: PlainStrings,
+) -> Result<(), (String, String)> {
     let name = column.name().as_str();
     if name.is_empty() {
         return Err((

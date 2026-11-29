@@ -19,6 +19,9 @@ kyto-exec = { path = "../kyto-exec" }
 kyto-store = { path = "../kyto-store" }
 # Differential expression (task 6.10) runs a plan's output through the executor.
 kyto-plan = { path = "../kyto-plan" }
+# rank_genes_groups folds the t-test's groups in parallel on the run's pool (task 12.9);
+# the version kyto-exec locks.
+rayon = "1.12.0"
 # erf, erfc and lgamma for the tests' p-values (task 6.10); the version already locked.
 libm = "0.2.16"
 # Evaluates a gene-set predicate on the gene table; same version as kyto-core.

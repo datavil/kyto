@@ -20,7 +20,7 @@ use polars::prelude::{
 };
 
 use crate::table_axis::TableAxis;
-use crate::table_check::{PlainStrings, check_table};
+use crate::table_check::{PlainStrings, check_column, check_table};
 use crate::table_columns::{ColumnSchema, table_columns};
 use crate::tiling::Tiling;
 use crate::zarr_arrays::store_io;
@@ -200,6 +200,57 @@ pub fn read_ids(store: &Path, axis: TableAxis, n_rows: u64) -> Result<Vec<String
             Ok(id.to_owned())
         })
         .collect()
+}
+
+/// Read the column `name` of the `axis` table of the store at `store`, and only that
+/// column (task 12.9: `rank_genes_groups` needs one cell column, not the whole table).
+/// `n_rows` is the axis length from `schema.json`.
+///
+/// Returns the column as stored (strings as `Enum`), a new column the caller owns.
+///
+/// # Errors
+/// - `KY-E110` if the file cannot be opened, is not Parquet or has no column `name`.
+/// - `KY-E113` if the column breaks format.md §5.2 or §5.4 (the ID column not `String`;
+///   another column with a reserved name or a dtype a store does not allow, plain
+///   `String` included) or does not have `n_rows` rows.
+pub fn read_table_column(
+    store: &Path,
+    axis: TableAxis,
+    name: &str,
+    n_rows: u64,
+) -> Result<Column, KytoError> {
+    let path = store.join(axis.file_name());
+    let path_text = path.display().to_string();
+    let corrupt = |problem: String| KytoError::CorruptTable {
+        path: path_text.clone(),
+        problem,
+    };
+    let file = File::open(&path).map_err(|error| store_io("open table", &path_text, error))?;
+    let mut frame = table_reader(file)
+        .with_columns(Some(vec![name.to_owned()]))
+        .finish()
+        .map_err(|error| store_io("read table", &path_text, error))?;
+    let column = frame
+        .drop_in_place(name)
+        .map_err(|error| store_io("read table", &path_text, error))?;
+    if name == axis.id_column() {
+        if column.dtype() != &DataType::String {
+            return Err(corrupt(format!(
+                "the ID column '{name}' is {}, not String",
+                column.dtype()
+            )));
+        }
+    } else {
+        check_column(&column, PlainStrings::Forbidden)
+            .map_err(|(problem, _)| corrupt(format!("the column '{name}' {problem}")))?;
+    }
+    if u64::try_from(column.len()).ok() != Some(n_rows) {
+        return Err(corrupt(format!(
+            "it has {} rows, but schema.json says {n_rows}",
+            column.len()
+        )));
+    }
+    Ok(column)
 }
 
 /// Read the `symbol` column of the gene table of the store at `store`, and only that

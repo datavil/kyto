@@ -1748,6 +1748,160 @@ has digest `063002453e1468a6` and the 1M layout `cbb3ae8328baccc3` on every thre
 measured (1, 2, 4, 10 at 50k; 4 and 10 at 1M), both equal to the sequential SGD's. The pbmc3k
 reproducibility tests and stored layouts are unchanged.
 
+## `rank_genes_groups`, t-test (task 12.9)
+
+### Profile (phase 1, Nov 29, 2026)
+
+`samply` on `scan(kyto_out).rank_genes_groups("leiden", method="t-test", layer="log1p")`, the
+50k output of 12.1 (49,888 cells, 2,000 HVGs, 8.74 million stored values, `log1p` 17 MB
+compressed and 70 MB decoded), release build with line tables, at `9b3ad2b`. The machine was
+busy (1-minute load average 8 to 25; 12.11, 12.12 and 6.19 running), so the proportions count,
+not the seconds. Profiles and scripts: `kyto-12-9/{profiles,scratch}` on the ZKT7 volume.
+
+**Most of 12.1's 0.23 s is not the step.** The harness (`extra_steps.py --child
+kyto_rank:t-test`) times a fresh process, so its clock includes the first `import polars`,
+which kyto's binding does inside `rank_genes_groups` (`py.import("polars")` for `pl.defer`).
+scanpy's side is timed after its read and a warm-up call, so it pays no imports. Split by
+`split2.py` (one process: import, then 8 calls; seconds):
+
+| Threads | `import polars` | first call | later calls (median) | harness, fresh process | scanpy, same load |
+|---|---|---|---|---|---|
+| 1 | 0.055 | 0.11 to 0.13 | 0.10 to 0.12 | 0.16 | 0.077 |
+| 4 | 0.053 | 0.060 | 0.057 | - | - |
+| 10 | 0.053 | 0.055 | 0.052 | 0.11 | 0.068 |
+
+- The first call costs what a later one does: no warm-up effect inside kyto.
+- `import polars` is 0.055 s with cached bytecode and 0.41 s without. Agent shells here set
+  `PYTHONDONTWRITEBYTECODE=1`, and with it the harness gave 0.72 to 0.96 s: the polars import
+  compiled from source in every fresh process (`Py_CompileStringObject` 0.37 s of the profile).
+  I could not reproduce 12.1's 0.23 s exactly; it sits between these two cases.
+- So once polars is loaded, kyto is already faster than scanpy on 10 threads (0.052 s against
+  0.068 s, 0.76x) and slower on one (about 1.4x). Peak RSS: kyto 105 to 139 MB, scanpy 540 MB.
+
+**Equal work (golden rule 8).** scanpy's 0.07 s is `tl.rank_genes_groups` plus
+`get.rank_genes_groups_df` on a CSR matrix already in memory (its `read_h5ad` is outside the
+clock). kyto's clock holds `scan` (open the store, read the gene table and its 20,000 symbols),
+reading and decoding the layer, the moments, the tests and the frame. kyto does more work inside
+its clock; the comparison below keeps that and only moves the polars import out.
+
+Where a warm call's time goes (`rank-ttest-loop-{1,10}`, 30 calls each, per call):
+
+| Part | 1 thread | 10 threads | Thread |
+|---|---|---|---|
+| Reading the layer: zstd decode, file opens (`__open`), joining tiles (`memmove`), `read_parts_of`, `check_tile_rows`, `BlockPick::position` | 167 ms CPU (zstd 75 ms, opens 20 ms) | 85 ms CPU over 10 threads | the executor's pool |
+| `GroupMoments::add_cell` (Welford per stored value) | 26 ms | 17 ms | the caller |
+| The per-cell loop around it: labels as `String`s, `LabelCodes::code` hash, the `(usize, f64)` buffer | about 10 ms | about 7 ms | the caller |
+| `GroupColumn::labels`: `read_table` of the whole cell table, for one column | 5 ms | 4 ms | the caller |
+| Waiting for the next block (`recv`) | 25 ms | 13 ms | the caller |
+| `t_test` (Welch, `regularized_incomplete_beta`) | 4 ms | 3 ms | the caller |
+| `scan` (`read_symbols` 6 ms) | 7 ms | 7 ms | the caller |
+
+Reading the code (`rank_genes.rs` `Run::pass`/`block`/`first_pass`, `rank_genes_moments.rs`):
+
+- **The layer is read once, in parallel.** The output asks only for the `log1p` layer and the
+  `groupby` column (`Output::members`); the executor reads and decodes blocks on its pool, blocks
+  in flight per thread (5.13), as every stream does. All 2,000 genes are needed. Nothing is
+  decoded twice, and there is no earlier pass in this call to fuse with: the t-test needs one
+  pass, Wilcoxon reuses it when the values fit.
+- **The fold is sequential, per cell, on the calling thread.** Each cell's values are copied
+  into a `(usize, f64)` buffer, then folded into its group's Welford mean and squared deviations,
+  in cell order. This order is what makes the bits independent of blocks and threads (R11), and
+  Welford's `delta / n` per value is what scanpy's `mean_var` computes.
+- **"1 thread" is two threads.** With `threads=1` the executor's one pool thread reads while the
+  calling thread folds. On one thread the caller waits on the reader (25 ms a call), so the read
+  bounds the step; on 10 threads the reader keeps ahead, and the caller's 31 ms of folding and
+  per-cell overhead bounds it.
+
+### Cause
+
+Three things, by size: (1) the harness clocks the first `import polars` (0.055 s, or 0.41 s
+without cached bytecode), which scanpy's side never pays; (2) on one thread, reading and
+decoding 70 MB of tiles that scanpy already holds in memory (the store side, shared code: 12.10
+owns tile decode on one thread); (3) on many threads, the single-threaded per-cell fold and its
+per-cell overhead on the calling thread.
+
+### Options
+
+| # | Option | Expected gain (50k, harness time) | Accuracy risk |
+|---|---|---|---|
+| A | **Import polars outside the clock.** In `extra_steps.py`, `import polars` before `start` for the kyto task, as scanpy's side is timed after its imports; state it in the docstring. Also print a warning when `sys.dont_write_bytecode` is set. | -0.055 s at every thread count (0.16 to about 0.11 s on 1 thread, 0.11 to about 0.052 s on 10, under load) | None: no kyto code changes. |
+| B | **A leaner per-cell loop.** Fold straight from the block's `indices` and `f32`/`u32` values (no `(usize, f64)` buffer per cell); turn the block's labels into slots once per block from the column's codes (an `Enum`'s physical codes map to slots by a small table; text and numbers keep `LabelCodes`), not one `String` and one hash per cell; read only the `groupby` column of the cell table, not the whole table (polars `with_columns` inside `group_labels.rs`, no change to `kyto-store`). | About -10 ms on the caller (31 to about 20 ms on 10 threads); on 10 threads about 0.045 s | None: the same values reach the same Welford updates in the same order, so the frame is bit-identical. Same widening `f32 -> f64` per value. |
+| C | **Fold the groups in parallel.** Per block, list each slot's rows in order (one stable pass), then fold the slots on the run's threads, each slot's rows in cell order. Every (group, gene) Welford chain sees the same values in the same order, whatever the thread count. | `add_cell` 17 ms to about 4 to 5 ms on 10 threads (the largest of the 8 Leiden groups holds about a quarter of the cells); the reader then bounds the step: about 0.035 to 0.040 s on 10 threads, about 0.045 s on 4. Nothing on 1 thread. | None: bit-identical (R11), the same argument as B. Imbalance with one dominant group only costs speed. |
+| D | Accumulate per block and merge (Chan's combine), in parallel inside the stream. | Like C | **Changes the bits** (merged moments are not sequential Welford): an algorithm change needing a `deviations.md` row and tolerance checks, for no gain over C. **Not proposed.** |
+| E | Sums of `x` and `x²` instead of Welford, or `delta * (1/n)` instead of `delta / n`. | 2 to 5 ms | Changes the bits and the numerics against scanpy's Welford. **Not proposed.** |
+| F | The read itself on one thread: one file open per tile read (`__open` 20 ms a call), the tile join (`memmove` 15 ms), `check_tile_rows` 7 ms, `BlockPick::position` 5 ms, zstd 75 ms; also `scan`'s `read_symbols` (6 ms). | Up to about 30 ms on 1 thread without touching zstd | Shared store and scan code, used by every step: out of 12.9's scope (ask first). Belongs with 12.10 (tile decode on one thread); listed there as a follow-up, not done here. |
+
+### Recommended order
+
+1. **A**, then re-measure: it is most of the gap and touches no kyto code.
+2. **B** in `rank_genes.rs` and `group_labels.rs`. Wilcoxon goes through the same per-cell loop
+   (`Run::block`), so it gets B too; its output must stay bit-identical as well.
+3. **C** only if 10 threads are still above target after B.
+4. D and E are not taken; F goes to 12.10 as a note.
+
+Tests: today's frame (every column, every bit, `t-test` and `wilcoxon`, with `groups`,
+`reference`, a null label, `Enum`, numeric and text `groupby`, `u32` and `f32` layers) saved from
+`9b3ad2b` and compared after the change at 1, 4 and 10 threads; the 6.10 parity tests unchanged
+under the 10.2 tolerances (no entry touched).
+
+### Stop condition (approved by the user, Nov 29, 2026: "A+B, C if needed")
+
+- **Target** (harness time, `extra_steps.py rank` after A, median of 3, quiet machine): at most
+  **0.040 s on 10 threads** (0.6x scanpy's 0.07 s), at most **0.050 s on 4 threads**, and at
+  most **0.090 s on 1 thread** (1.2x scanpy's 0.077 s; the read bounds it, so this mostly comes
+  from A); frame bit-identical to `9b3ad2b`'s at 1, 4 and 10 threads, for both methods.
+- **Time box:** half a working day for B (and C if needed). If it runs out, A and B are taken as
+  long as they keep the bits, and the rest goes back as a note.
+
+### Result (phase 3, Nov 29, 2026): A + B + C
+
+`extra_steps.py rank` on the 12.1 50k data, median of 3 fresh processes, in a quiet window
+given by the maestro session (1-minute load average 3.1 to 3.5; other sessions idle), at
+`fba6280` plus this change. "Before" is main's build (`d2971a7`, the binding of 6.19) timed in
+the same window by swapping the extension. Raw: `kyto-12-9/timed/` on the ZKT7 volume.
+
+| `rank_genes_groups`, t-test | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| kyto, before, 12.1's harness (`import polars` on the clock) | 0.152 | 0.107 | 0.105 |
+| kyto, before, harness with A | 0.108 | 0.058 | 0.054 |
+| **kyto, after (A + B + C)** | **0.103** | **0.042** | **0.039** |
+| scanpy (after its read and a warm-up call) | 0.079 | 0.067 | 0.068 |
+| kyto / scanpy | 1.30x | **0.63x** | **0.57x** |
+| peak RSS, kyto / scanpy (MB) | 103 / 540 | 125 / 541 | 138 / 541 |
+
+Wilcoxon, kyto only, before / after: 0.382 / 0.377, 0.342 / 0.349, 0.341 / 0.338 s at 1 / 4 / 10
+threads (unchanged; it keeps its sequential fold).
+
+- **The 10- and 4-thread targets are met; the 1-thread target (0.090 s) is not**: 0.103 s. On
+  one thread the read of the layer sets the time (decode and file opens on the executor's
+  thread while the caller waits), and that is store code shared by every step, left to 12.10
+  (option F). The user took the result with the miss: "Land, 1 thread to 12.10" (Nov 29,
+  2026), and 12.10 carries the 1-thread read cost. From 4 threads up kyto is faster than scanpy
+  with 4x less memory, while doing more inside its clock (scan, read and decode).
+- **Bits:** the frames of 10 cases (both methods; `log1p` (`f32`) and `counts` (`u32`) layers;
+  listed groups against a reference and against the rest; a computed boolean `groupby` from
+  `with_cells`) are bit-identical to `9b3ad2b`'s at 1, 4 and 10 threads. The 6.10 parity
+  suite (its R11 reruns at all threads and at blocks of 37 cells included) passes unchanged
+  under the 10.2 tolerances.
+- **What was built.**
+  - **A:** `extra_steps.py` imports polars before the clock and warns when
+    `PYTHONDONTWRITEBYTECODE` is set.
+  - **B:** cells are folded straight from the block's `indices` and values (`CellRow`, no
+    `(usize, f64)` copy per cell); the labels of a block come as one text column, not a `String`
+    per cell (the planned `Enum` code table was not needed: the hash lookup is 0.6 ms a call); a
+    stored `groupby` column is read alone through a new `kyto_store::read_table_column`, with the
+    store's dtype and row checks (task 12.9, at the maestro's choice; 6.19 may reuse it), not the
+    whole cell table.
+  - **C** (needed: B alone gained about 5% on 10 threads, 0.080 to 0.075 s in an A/B on a busy
+    machine, with the fold still about 30 ms on the caller): the t-test folds each block's groups in parallel on the stream's own pool
+    (`BlockStream::thread_pool`, `install` between blocks, as the sink does since 5.20), each
+    group's rows in cell order after a stable counting sort, so no thread is added beyond
+    `threads` and the bits do not depend on the thread count. Wilcoxon stays sequential (its
+    values to rank are collected in cell order).
+- **Where the 10-thread time goes now** (profile, per call): waiting for the next block 12.5 ms,
+  the parallel fold 7 ms, labels 3 ms, the t-test 2.5 ms, `scan` 3 ms. The reader is now the
+  critical path on every thread count.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

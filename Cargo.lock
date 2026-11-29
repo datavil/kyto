@@ -3412,6 +3412,7 @@ dependencies = [
  "kyto-store",
  "libm",
  "polars",
+ "rayon",
  "serde_json",
  "tempfile",
 ]

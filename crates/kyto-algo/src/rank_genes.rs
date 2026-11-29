@@ -3,8 +3,9 @@
 //! returning one Polars frame.
 //!
 //! Does: run a plan's output (the tested layer and the `groupby` cell column) through
-//! the executor and fold it in cell order on the calling thread: per group gene
-//! moments ([`GroupMoments`]) in a first pass, which is all the t-test needs; Wilcoxon
+//! the executor and fold it in cell order: per group gene moments ([`GroupMoments`]) in
+//! a first pass, which is all the t-test needs (its groups folded in parallel on the
+//! run's pool, each group's cells in order, so the bits never depend on threads); Wilcoxon
 //! also ranks each gene's values among the compared cells ([`RankEntries`]): in that
 //! same pass when all stored non-zero values fit in `max_rank_values`, otherwise in
 //! one more pass per range of genes that fits. Then each compared group's statistic,
@@ -27,6 +28,7 @@ use kyto_error::KytoError;
 use kyto_exec::{CellValues, ExecuteOptions, Pipeline, PipelineBlock};
 use kyto_plan::{Member, OptimizeOptions, Output, PhysicalOptions, Plan, physical_plan};
 use polars::prelude::{DataFrame, IntoColumn, NamedFrom, Series};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::distributions::{benjamini_hochberg, bonferroni, normal_two_sided};
 use crate::group_labels::{GroupColumn, LabelCodes};
@@ -176,10 +178,10 @@ pub fn rank_genes_groups(
         execute,
         layer,
         store: store.clone(),
-        column: GroupColumn::new(&parameters.groupby, &store),
+        column: GroupColumn::new(&parameters.groupby, &store, plan.root().schema().n_cells),
         selection,
         codes: LabelCodes::default(),
-        buffer: Vec::new(),
+        slots: Vec::new(),
     };
     let mut first = run.first_pass(parameters)?;
     let groups = run.groups(&first, parameters)?;
@@ -321,6 +323,118 @@ struct Groups {
     reference: Option<usize>,
 }
 
+/// One block's cells: each row's slot and its stored genes and values, straight from
+/// the block (no copy, task 12.9).
+struct BlockRows<'a> {
+    /// The slot of each row ([`REMAINDER`] for no slot).
+    slots: &'a [u32],
+    indptr: &'a [u64],
+    indices: &'a [u32],
+    data: CellValues<'a>,
+}
+
+impl<'a> BlockRows<'a> {
+    /// Row `row`'s genes and values.
+    fn row(&self, row: usize) -> CellRow<'a> {
+        let range = self.indptr[row] as usize..self.indptr[row + 1] as usize;
+        let values = match self.data {
+            CellValues::F32(values) => CellValues::F32(&values[range.clone()]),
+            CellValues::U32(values) => CellValues::U32(&values[range.clone()]),
+        };
+        CellRow {
+            genes: &self.indices[range],
+            values,
+        }
+    }
+}
+
+/// One cell's stored genes and values.
+#[derive(Debug, Clone, Copy)]
+struct CellRow<'a> {
+    genes: &'a [u32],
+    values: CellValues<'a>,
+}
+
+impl CellRow<'_> {
+    /// Fold the cell into a group's moments (each value widened to `f64`).
+    fn add_to_moments(self, moments: &mut GroupMoments) {
+        match self.values {
+            CellValues::F32(values) => moments.add_cell(row_entries(self.genes, values)),
+            CellValues::U32(values) => moments.add_cell(row_entries(self.genes, values)),
+        }
+    }
+
+    /// Add the cell's values to Wilcoxon's values to rank, as slot `slot`.
+    fn add_to_entries(self, slot: u32, entries: &mut RankEntries) {
+        match self.values {
+            CellValues::F32(values) => entries.add_cell(slot, row_entries(self.genes, values)),
+            CellValues::U32(values) => entries.add_cell(slot, row_entries(self.genes, values)),
+        }
+    }
+}
+
+/// `(gene, value as f64)` of one cell's stored entries.
+fn row_entries<'a, T: Copy + Into<f64>>(
+    genes: &'a [u32],
+    values: &'a [T],
+) -> impl Iterator<Item = (usize, f64)> + 'a {
+    genes
+        .iter()
+        .zip(values)
+        .map(|(gene, value)| (*gene as usize, (*value).into()))
+}
+
+/// Fold one block's rows into their groups' moments, the groups in parallel on
+/// `thread_pool` (task 12.9). Each group folds its own rows in cell order, so every
+/// (group, gene) Welford chain sees the same values in the same order as one sequential
+/// fold over the cells: the same bits on any number of threads (R11). `groups` are the
+/// slots' moments, the remainder last (it takes the rows of slot [`REMAINDER`]).
+fn fold_groups_parallel(
+    thread_pool: &rayon::ThreadPool,
+    rows: &BlockRows<'_>,
+    groups: Vec<&mut GroupMoments>,
+    order: &mut Vec<u32>,
+) {
+    let remainder = groups.len() - 1;
+    let group_of = |slot: u32| {
+        if slot == REMAINDER {
+            remainder
+        } else {
+            slot as usize
+        }
+    };
+    // A stable counting sort of the block's rows by group.
+    let mut starts = vec![0_usize; groups.len() + 1];
+    for slot in rows.slots {
+        starts[group_of(*slot) + 1] += 1;
+    }
+    for group in 0..groups.len() {
+        starts[group + 1] += starts[group];
+    }
+    let mut next = starts.clone();
+    order.clear();
+    order.resize(rows.slots.len(), 0);
+    for (row, slot) in rows.slots.iter().enumerate() {
+        let group = group_of(*slot);
+        order[next[group]] = row as u32;
+        next[group] += 1;
+    }
+    let order = &order[..];
+    let work: Vec<(&mut GroupMoments, &[u32])> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(group, moments)| (moments, &order[starts[group]..starts[group + 1]]))
+        .filter(|(_, group_rows)| !group_rows.is_empty())
+        .collect();
+    thread_pool.install(|| {
+        work.into_par_iter().for_each(|(moments, group_rows)| {
+            for row in group_rows {
+                rows.row(*row as usize).add_to_moments(moments);
+            }
+        });
+    });
+}
+
 /// One call's run: the pipeline, and how labels become slots.
 struct Run<'a> {
     pipeline: Pipeline,
@@ -331,7 +445,8 @@ struct Run<'a> {
     column: GroupColumn,
     selection: Selection,
     codes: LabelCodes,
-    buffer: Vec<(usize, f64)>,
+    /// Each row's slot, reused across blocks.
+    slots: Vec<u32>,
 }
 
 impl Run<'_> {
@@ -357,11 +472,11 @@ impl Run<'_> {
         }
     }
 
-    /// Stream the plan once: the gene IDs, then every cell's slot and stored values
-    /// handed to `fold` (in cell order), and the number of cells.
+    /// Stream the plan once: the gene IDs, then each block's rows (in cell order, with
+    /// their slots) handed to `fold` with the run's thread pool, and the number of cells.
     fn pass(
         &mut self,
-        mut fold: impl FnMut(&[String], u32, &[(usize, f64)]),
+        mut fold: impl FnMut(&[String], &rayon::ThreadPool, &BlockRows<'_>),
     ) -> Result<(Vec<String>, u64), KytoError> {
         let mut stream = self.pipeline.run(self.execute.clone())?;
         let gene_ids: Vec<String> = match stream.genes() {
@@ -378,10 +493,11 @@ impl Run<'_> {
             // No gene steps: the plan's genes are exactly the stream's.
             None => self.plan_gene_ids.clone(),
         };
+        let thread_pool = Arc::clone(stream.thread_pool());
         let mut n_cells = 0;
         while let Some(block) = stream.next() {
             let block = block?;
-            n_cells += self.block(&block, &gene_ids, &mut fold)?;
+            n_cells += self.block(&block, &gene_ids, &thread_pool, &mut fold)?;
             stream.recycle(block);
         }
         Ok((gene_ids, n_cells))
@@ -391,7 +507,8 @@ impl Run<'_> {
         &mut self,
         block: &PipelineBlock,
         gene_ids: &[String],
-        fold: &mut impl FnMut(&[String], u32, &[(usize, f64)]),
+        thread_pool: &rayon::ThreadPool,
+        fold: &mut impl FnMut(&[String], &rayon::ThreadPool, &BlockRows<'_>),
     ) -> Result<u64, KytoError> {
         let labels = self.column.labels(block)?;
         let Some(layer) = block.layers.get(&self.layer) else {
@@ -405,31 +522,28 @@ impl Run<'_> {
                 gene_ids.len()
             )));
         }
-        let indptr = layer.indptr();
-        let indices = layer.indices();
-        let mut buffer = std::mem::take(&mut self.buffer);
-        for (row, label) in labels.iter().enumerate() {
-            let slot = self.slot(label.as_deref());
-            let range = indptr[row] as usize..indptr[row + 1] as usize;
-            buffer.clear();
-            let genes = indices[range.clone()].iter().map(|gene| *gene as usize);
-            match layer.data() {
-                CellValues::F32(values) => {
-                    buffer.extend(genes.zip(values[range].iter().map(|value| f64::from(*value))));
-                }
-                CellValues::U32(values) => {
-                    buffer.extend(genes.zip(values[range].iter().map(|value| f64::from(*value))));
-                }
-            }
-            fold(gene_ids, slot, &buffer);
-        }
-        self.buffer = buffer;
+        let mut slots = std::mem::take(&mut self.slots);
+        slots.clear();
+        slots.extend(labels.iter().map(|label| self.slot(label)));
+        fold(
+            gene_ids,
+            thread_pool,
+            &BlockRows {
+                slots: &slots,
+                indptr: layer.indptr(),
+                indices: layer.indices(),
+                data: layer.data(),
+            },
+        );
+        self.slots = slots;
         Ok(labels.len() as u64)
     }
 }
 impl Run<'_> {
     /// The first pass: every slot's moments and, for Wilcoxon, the values to rank if
-    /// they fit.
+    /// they fit. The t-test folds each block's groups in parallel
+    /// ([`fold_groups_parallel`]); Wilcoxon folds its cells one by one, in cell order,
+    /// as its values to rank are collected in that order.
     fn first_pass(&mut self, parameters: &RankGenesGroups) -> Result<FirstPass, KytoError> {
         let kind = match parameters.method {
             DifferentialTest::TTest => MomentKind::Welford,
@@ -440,7 +554,8 @@ impl Run<'_> {
         let mut slots: Vec<GroupMoments> = Vec::new();
         let mut remainder: Option<GroupMoments> = None;
         let mut entries: Option<RankEntries> = None;
-        let (gene_ids, n_cells) = self.pass(|gene_ids, slot, values| {
+        let mut order: Vec<u32> = Vec::new();
+        let (gene_ids, n_cells) = self.pass(|gene_ids, thread_pool, rows| {
             let n_genes = gene_ids.len();
             let remainder = remainder.get_or_insert_with(|| {
                 if wilcoxon {
@@ -448,18 +563,27 @@ impl Run<'_> {
                 }
                 GroupMoments::new(kind, n_genes)
             });
-            let moments = if slot == REMAINDER {
-                remainder
-            } else {
-                let slot = slot as usize;
-                while slots.len() <= slot {
+            if let Some(largest) = rows.slots.iter().filter(|slot| **slot != REMAINDER).max() {
+                while slots.len() <= *largest as usize {
                     slots.push(GroupMoments::new(kind, n_genes));
                 }
-                &mut slots[slot]
-            };
-            moments.add_cell(values.iter().copied());
-            if let Some(entries) = &mut entries {
-                entries.add_cell(slot, values.iter().copied());
+            }
+            if !wilcoxon && thread_pool.current_num_threads() > 1 {
+                let groups = slots.iter_mut().chain(std::iter::once(remainder)).collect();
+                fold_groups_parallel(thread_pool, rows, groups, &mut order);
+                return;
+            }
+            for (row, slot) in rows.slots.iter().enumerate() {
+                let values = rows.row(row);
+                let moments = if *slot == REMAINDER {
+                    &mut *remainder
+                } else {
+                    &mut slots[*slot as usize]
+                };
+                values.add_to_moments(moments);
+                if let Some(entries) = &mut entries {
+                    values.add_to_entries(*slot, entries);
+                }
             }
         })?;
         let n_genes = gene_ids.len();
@@ -678,7 +802,11 @@ impl Run<'_> {
                 end,
                 capacity.max(usize::try_from(held).unwrap_or(usize::MAX)),
             );
-            self.pass(|_, slot, values| entries.add_cell(slot, values.iter().copied()))?;
+            self.pass(|_, _, rows| {
+                for (row, slot) in rows.slots.iter().enumerate() {
+                    rows.row(row).add_to_entries(*slot, &mut entries);
+                }
+            })?;
             if entries.overflowed() {
                 return Err(
                     self.corrupt("a later pass streamed more values than the first".to_owned())
