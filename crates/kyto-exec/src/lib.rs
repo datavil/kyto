@@ -90,6 +90,7 @@ mod statistics;
 mod umap;
 mod umap_power;
 mod umap_sgd;
+mod umap_sgd_parallel;
 mod umap_spectral;
 
 pub use aggregate::aggregate_store;

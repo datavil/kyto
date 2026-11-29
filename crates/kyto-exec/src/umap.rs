@@ -17,8 +17,10 @@
 //!   gradients in `f64` clipped to 4, positions in `float32`, the learning rate falling
 //!   linearly; the powers of the distance from kyto's own kernel (`umap_power.rs`).
 //!
-//! The SGD's order is sequential (as umap-learn's with a seed), so the layout has the
-//! same bits on any thread count and platform (R11).
+//! The SGD's order is sequential (as umap-learn's with a seed). On the rayon pool it runs
+//! units that do not conflict at the same time (`umap_sgd_parallel.rs`, task 12.12), and
+//! every value a sample reads is the one the sequential order gives it, so the layout has
+//! the same bits on any thread count and platform (R11).
 //! Negative samples draw from umap's Tausworthe generator (`tau_rand_int`), one state
 //! per vertex seeded from kyto's seed (SplitMix64), not from numpy's `RandomState`:
 //! kyto's layout is not umap's bit for bit (deviations.md).
@@ -32,7 +34,8 @@ use kyto_plan::{Metric, UMAP_MAX_COMPONENTS, Umap, UmapInit};
 use crate::connectivities::ConnectivityGraph;
 use crate::run_control::RunControl;
 use crate::umap_power::Powers;
-use crate::umap_sgd::{Curve, Edge, Schedule, optimize_sequential};
+use crate::umap_sgd::{Curve, Edge, Schedule};
+use crate::umap_sgd_parallel::optimize_parallel;
 use crate::umap_spectral::{Draws, spectral_layout};
 
 /// scanpy's epochs up to this many cells (500), and 200 above.
@@ -152,7 +155,7 @@ pub(crate) fn layout(
         gamma: params.gamma,
         powers: Powers::new(b),
     };
-    optimize_sequential(
+    optimize_parallel(
         &mut embedding,
         &mut schedule,
         &curve,

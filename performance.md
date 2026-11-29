@@ -1524,6 +1524,230 @@ average about 4.8, so not the final numbers):
   allows it); and D (interleaving two units of a level on one core to hide the latency of `pow`
   and the division), which also helps one thread.
 
+### 12.12: a parallel SGD that holds up on a busy machine (strategy, Nov 29, 2026)
+
+Phase 1 worked from 12.6's code and a scratch crate, `kyto-12-12/proto` on the ZKT7 volume. The
+crate holds the SGD of `9b3ad2b` (A + B), a schedule simulator, and four exact parallel
+executors, run on 12.6's 50k graph and on the 1M exact graph. All timings are the SGD alone,
+in seconds. The machine was **not quiet**: mediaanalysisd, a game client and others held 2 to 4
+cores throughout (1-minute load average 3 to 8 before any burner). So only the ratios count.
+Every parallel run below gave the sequential SGD's digest, bit for bit, at every thread count,
+loaded runs included.
+
+#### Cause: C's floor was its overheads, not its levels
+
+The simulator replays the real schedule and draws. It gives each unit its cost (its samples at
+22 ns each on a performance core, 0.42 of that speed on an efficiency core, which is the
+throughput 10 copies of the SGD reached together). It then schedules the units under each
+policy:
+
+| 200 epochs, 50k (simulated) | 1 | 2 | 4 | 10 threads |
+|---|---|---|---|---|
+| Level barrier (C's rule), 1 µs a barrier | 9.3 | 4.8 | 2.6 | 2.2 |
+| Exact dataflow (each unit waits only for its own predecessors) | | 4.6 | 2.5 | 1.9 |
+| Critical path, unlimited threads | | | | 0.68 |
+
+The real counts: 9.9 million units, 1,531 to 1,643 levels an epoch, 30 to 34 units a level, and
+41.6 samples a unit (about 0.9 µs). Most units' latest predecessor is under 256 units back.
+So the level structure alone allows about 2.2 s on 10 threads, not C's 6.3 s. The 3 s floor
+came from three overheads:
+
+1. **The planner, on one thread.** C's planner cost about 3 s of CPU a run (1.1 s of that
+   sorting each level largest first), and it ran beside the workers on one core. A planner
+   that draws in parallel and keeps only the level pass sequential costs 1.2 s, of which
+   0.6 s is sequential (below).
+2. **Claim, then wait.** C's worker took the next unit from the counter, then waited for the
+   unit's level to open. So a worker that waits holds a unit of the next level. If that
+   worker is descheduled, the level cannot finish until the worker runs again. Ten threads on
+   a machine where other programs hold 3 to 4 cores means this happens all the time. C's
+   executor alone (planned in advance, measured below) reached 0.61 s on 8 threads, but took
+   1.55 to 4.98 s on 10 threads at a load of 3 to 4.
+3. **Spin, then yield.** Under 20 busy loops, C's executor took **100.5 s on 10 threads
+   against 2.65 s sequential** (20 epochs), 38x worse. Under 10 `yes` burners it took 14.5 s
+   against 0.44 s (10 epochs). The waiters spin and yield while the one thread that can make
+   progress waits for a core.
+
+Measured per level (claim-when-ready below, 10 threads): 8.6 µs a level, of which about
+3.7 µs is the level's work spread over the cores. The other 5 µs are the hand-over, imbalance
+and the slowest unit, often one on an efficiency core.
+
+#### What was tried (50 epochs, 50k, real executors, plan made in advance unless stated)
+
+| Executor | 1 | 4 | 6 | 8 | 10 threads |
+|---|---|---|---|---|---|
+| Sequential SGD (today) | 2.14 to 2.18 | | | | |
+| C's protocol: level order, claim then wait, spin then yield | 1.98 | 0.71 | 0.66 | 0.61 | 1.55 to 4.98 |
+| C's protocol, spin then sleep 20 µs | | 0.72 | 0.71 | 0.84 | 2.61 |
+| Exact dataflow: per-unit done flags, 74 predecessors a unit, spin then yield | 2.08 | 0.79 | | | 2.40 |
+| Exact dataflow, spin then sleep | | 0.82 | 0.74 | 0.68 | 1.19 |
+| **Levels, claim only ready units, spin then sleep** (planner on its own thread) | 1.91 | 0.75 | 0.70 | 0.68 | 0.665 |
+| the same, ready units claimed in batches of 4 (run one after the other) | | 0.83 | 0.90 | 0.87 | 0.86 |
+| **+ D: two units of a level interleaved on one core** | 1.34 | 0.78 | | | 0.69 |
+| **+ D, two units a claim** | 1.34 | 0.615 | 0.64 | | 0.59 |
+
+- **Claim only ready units.** A worker reads the finished count, works out which level is
+  open, and takes units below that level's end with a compare-and-swap. Every unit it can
+  claim is runnable at once, so a waiting worker never holds work. This alone removed the
+  10-thread collapse (4.98 s to 0.665 s).
+- **Spin then sleep**: about 2,000 spins (a few µs, longer than a level's normal wait), then
+  `sleep(20 µs)` until the level opens. A sleeping worker gives its core to the thread that
+  holds the open level's last unit. A sleep of 200 µs was worse (the dataflow runs went from
+  0.49 to 2.04 s under load). Waking on an event (`park`/`unpark`, a condition variable) was
+  not needed.
+- **D works.** Units of one level touch disjoint written sets, and neither reads what the
+  other writes. So a worker can run two of them sample by sample in one instruction stream.
+  The out-of-order core then overlaps two dependent chains: 1.42x per core, one thread
+  included (1.91 s to 1.34 s).
+- **Exact dataflow is no better in practice** than levels with ready claims. Its planner is
+  3x costlier (74 predecessors a unit), and it needs per-unit flags. Not taken.
+
+**Full runs, all work inside N threads** (the planner's level pass on the scope's calling
+thread while N - 1 workers run the previous epoch; that thread then joins the work):
+
+| 200 epochs, 50k | 1 | 2 | 4 | 6 | 8 | 10 threads |
+|---|---|---|---|---|---|---|
+| Sequential SGD (today) | 9.02 to 9.23 | | | | | |
+| Phase A in parallel, as its own step | 7.64 | 4.71 | 3.30 / 2.89 | 3.04 | 2.80 / 2.83 | 3.05 / 2.73 |
+| Phase A in the planner job, overlapped with the workers | | | 2.60 | | 2.51 | 2.38 |
+
+Where two values are given, the second was measured a minute apart from the line below it, at
+the same load (about 7). At 1M (the first 20 of 200 epochs), sequential took 15.7 to 16.8 s.
+Phase A in parallel took 14.2 / 4.78 / 3.42 s on 1 / 4 / 10 threads. Phase A in the planner
+job took 5.22 / 4.85 s on 4 / 10 threads. That is planner-bound: phase A at 1M is 3.3 s of
+one thread's time per 20 epochs. So phase A overlapped wins at 50k, and phase A in parallel
+wins at 1M.
+
+#### Under load (20 busy loops, `awk 'BEGIN{while(1){}}'`, started 5 s before)
+
+| | Sequential (same load) | 1 | 4 | 10 threads |
+|---|---|---|---|---|
+| C's protocol, 20 epochs | 2.65 | | | 100.5 |
+| Ready claims, spin then sleep, 20 epochs | 2.26 | 2.50 | 0.84 | 0.39 |
+| Ready claims + D, all inside N threads, 50 epochs | 6.83 | 5.40 | 2.15 | 1.43 |
+
+Loaded, the new executor on 10 threads is 4.8x faster than the sequential SGD under the same
+load, where C's was 38x slower. The same held under 20 `yes` burners and with the process niced
+to 15 (0.44 s against 2.04 s sequential, 20 epochs).
+
+#### Options
+
+| # | Option | Expected gain (50k SGD, 10 threads) | Under load | R11: why the bits cannot change |
+|---|---|---|---|---|
+| P | **Planner.** Per chunk (consecutive heads of one epoch, about 1M edges, fixed by the graph alone): phase A, in parallel over fixed head ranges, samples the due edges and draws the negative targets. Each head's edges and generator state live in one range, and the ranges are joined in head order. Phase B, sequential, gives each unit its level as C did. Phase C counts the units into level order. The workers read the stored dues and targets and never touch the schedule. | C's planner: about 3 s of CPU on one core. This one: 1.2 s (0.6 s sequential), and the workers no longer draw or check edges, so one thread runs a planned epoch 12% faster than the sequential loop. | Neutral | A head's draws and schedule updates happen only in its own samples, in CSR order, so drawing them per head range gives the sequential values. Levels come from one sequential pass in the sequential order, so they do not depend on the thread count. |
+| W | **Claim only ready units; spin, then sleep.** Compare-and-swap below the open level's end; about 2,000 spins, then `sleep(20 µs)`. Positions in `AtomicU32` with relaxed loads and stores; the finished count is added with `Release` and read with `Acquire`. | 4.98 to 0.665 s (50 epochs, against C's protocol) | **The fix**: a waiting worker never holds a unit, and a sleeping one frees its core. 0.39 s against 2.26 s sequential under 20 busy loops. | C's argument: a unit starts only after every unit of the lower levels of its chunk, and every earlier chunk, has finished. Units of one level do not conflict. So each read sees the value the sequential order gives it. The `Release`/`Acquire` pair makes those writes visible. |
+| D | **Two units of a level interleaved** on one core, two units a claim. | 1.42x per core: 0.665 to 0.59 s on 10 threads, 1.91 to 1.34 s on one (50 epochs) | Neutral | Same as W: the two units write disjoint vertices, and neither reads what the other writes. Each unit's samples keep their order and their operations, so the same functions run on the same values. |
+| G | **Guard**: a chunk whose average level holds fewer than 8 units runs on one thread (with D). For a star graph or tiny graphs, where every unit conflicts. | None on the 50k and 1M graphs; it stops a slowdown on graphs with little parallelism | Positive | The order inside a chunk is the level order, which already gives the sequential bits. |
+| O | **Where phase A runs.** (a) Serially in the planner job, overlapped with the workers: 2.38 s at 50k but planner-bound at 1M (4.85 s per 20 epochs). (b) In parallel as its own step: 2.73 s at 50k, 3.42 s per 20 epochs at 1M. (c) Pieces of phase A for the next chunk, which idle workers take instead of sleeping, while the planner job takes them in order and runs phase B behind. | (c) about 2.3 s at 50k and about 3 s per 20 epochs at 1M, from the two measured ends | Neutral | Phase A's output does not depend on who computes a piece. |
+| - | Not taken: exact dataflow (no better in practice, costlier planner); an adaptive thread-count controller (ready claims already degrade well); `park`/`unpark` waits (sleep is enough); coarser units (more conflicts, fewer units a level); Hogwild or synchronous SGD (breaks R11 or changes the algorithm). | | | |
+
+#### Recommendation
+
+Implement **P + W + D + G** in a new `umap_sgd_parallel.rs` beside `umap_sgd.rs`. `umap_sgd.rs`
+stays the sequential reference that the tests compare against. One thread plans each chunk,
+then runs it level by level with D (7.64 s against 9.02 s for the full 50k run). The sample functions
+(`attract` and `repel`) are shared through a positions accessor, so both paths run the very
+same operations. One `rayon::scope` per chunk: N - 1 workers run chunk c, and the calling
+thread plans chunk c + 1, then joins the workers. For phase A, start with **(b) at 1M and
+(a) at 50k**, chosen by the chunk count (a run of more than one chunk an epoch takes (b)). Do
+(c) only if the 50k target is missed. Cancellation (`RunControl`) is checked once a chunk.
+
+Expected UMAP step (SGD as measured above, plus about 1.2 s of spectral start and set-up at 50k,
+and about 25 s at 1M; to be confirmed on the quiet benchmark):
+
+| | 1 thread | 4 threads | 10 threads | 1M, 10 threads |
+|---|---|---|---|---|
+| Today (12.6) | 9.78 | 9.64 | 10.19 | 203.9 |
+| Expected | about 8.8 | about 3.8 to 4.5 | **about 3.6 to 4.0** | **about 60 to 75** |
+| scanpy | 14.04 | 14.10 | 14.10 | does not fit |
+
+At 50k the margin to 4.5 s is thin (0.5 to 0.9 s) on a loaded machine; O(c) is the reserve.
+
+#### Proposed stop condition
+
+- **Target:** the UMAP step of the 12.1 benchmark (`umap` prefix median minus `leiden` prefix
+  median, 3 fresh processes each, quiet machine) at 50k: at most **4.5 s on 10 threads**, 4
+  threads stated, and 1 thread no slower than 12.6's 9.78 s. At 1M on 10 threads: at most
+  **100 s**.
+- **R11:** the parallel layout equals the sequential SGD's bit for bit on 1, 2, 4, 8 and 10
+  threads. Tested on random graphs, a star graph, self loops, duplicate edges, negative rates 0
+  and 20, tiny graphs and runs of several chunks; the 50k layout's digest is the same at 1, 4
+  and 10 threads and equal to today's. The existing pbmc3k reproducibility tests and stored
+  layouts stay unchanged.
+- **Load:** under 20 busy loops, the 50k SGD on 10 threads takes at most 1.25x the sequential
+  SGD's time under the same load (prototype: 0.21x). With other programs holding cores, no
+  thread count is slower than 1.25x its own 1-thread time.
+- **Time box:** one working day. If P + W + D + G with phase A as above misses 4.5 s, O(c)
+  fits in the same day. If the target is still missed, I stop and report. What passes R11
+  and the load criterion, and is at least 2x faster than today on 10 threads, lands only if
+  you agree.
+
+### 12.12 result (phase 3, Nov 29, 2026): P + W + D + G
+
+Taken: `umap_sgd_parallel.rs`, P + W + D + G as recommended, with phase A on the whole pool from
+2M edges a chunk (O(b) at 1M) and on the planning thread below that (O(a) at 50k). O(c) was not
+built. `umap_sgd.rs` keeps the sequential SGD as the reference the tests compare against; both
+paths call the same `attract` and `repel` through a positions accessor. In two dimensions those
+read each coordinate once (`attract_plane`, `repel_plane`), with the same operations in the same
+order as the per-axis loop. That made the parallel runner as fast as the prototype; a bug hunt
+checked the two against the loop on 200,000 random cases, `-0.0`, NaN and infinities included.
+
+Memory. A plan (the units in level order, the due edges and the negative targets) of one 1M
+epoch is about 300 MB, and three were alive (the running plan, the next one and phase A's
+parts): peak RSS 3.89 GB against 2.68 GB for the sequential SGD (development harness, 10
+threads). Chunks of at most 4M edges (`CHUNK_EDGES`, about six a 1M epoch) brought it to 2.69 GB
+for 5 s more of a 40 s SGD (8M edges: 3.32 GB). The plans' buffers are reused from chunk to
+chunk; allocating them afresh cost 355 MB more at 50k.
+
+Timed by `kyto-12-12/scripts/time_12_12.sh` (12.6's script) on the 12.1 benchmark, release build
+with `wgpu`, at `9b3ad2b` plus this change. **The machine was not quiet**: the other sessions
+were paused, but a video call and a Jellyfin `ffmpeg` transcode ran throughout, `ffmpeg` alone
+holding about 2 cores. The load average is the 1-minute value logged around each run; it
+includes the benchmark's own threads.
+
+| 50k cells, UMAP step, s | 1 thread | 4 threads | 10 threads | 10 threads, quiet rerun |
+|---|---|---|---|---|
+| Before (12.6) | 9.78 | 9.64 | 10.19 | 10.19 |
+| **After** | **6.77** | **4.40** | 4.95 | **3.99** |
+| `umap` prefix runs, s | 15.9 to 17.3 | 6.9 to 9.2 | 7.0 to 7.2 | 6.00 to 6.23 |
+| `leiden` prefix runs, s | 7.0 to 9.7 (and 51.1) | 3.0 to 3.9 | 2.2 to 2.4 | 1.99 to 2.05 |
+| scanpy | 14.04 | 14.10 | 14.10 | 14.10 |
+| After / scanpy | 0.48 (2.1x faster) | 0.31 (3.2x faster) | 0.35 | 0.28 (3.5x faster) |
+| Target | no slower than 9.78: **met** | stated | at most 4.5: not met under the transcode | at most 4.5: **met** (2.55x over 12.6) |
+| Load average | 2.9 to 3.8 | 3.8 to 8.5 | 8.5 to 10.3 | 2.2 to 4.6 |
+| `umap` prefix peak RSS, MB | 767 (was 724) | 1,031 (was 1,019) | 938 (was 984) | 979 (was 984) |
+
+The quiet rerun (the user's choice, after the 4.95 s above) ran the 10-thread step alone, 5
+fresh processes each prefix, with the transcode stopped and the other sessions paused; a gate
+held each run until no `rustc`, `cargo`, test or other session's process was alive, and none
+was alive before or after any run (`kyto-12-12/scripts/rerun_50k_10.sh`).
+
+The 1-thread `leiden` prefix's first run took 51 s (a cold cache; the median leaves it out),
+and the others varied by 2.7 s, so the 1-thread step is the least certain value.
+
+| 1M cells, exact, 10 threads | Before (12.6) | After |
+|---|---|---|
+| UMAP step (`n13`), s | 203.9 | **94.1** (target at most 100: **met**) |
+| Whole exact run, s | 327.0 | 254.6 |
+| Peak RSS, MB | 6,082 | 4,807 |
+| Load average | 2.0 to 3.4 | 10.3 at the start, 16.0 at the end |
+
+The whole run's other steps (neighbours 95.2 s against 12.4's 84 s) ran slower under the
+transcode, so the run's peak and total are not comparable step for step.
+
+Under load (20 busy loops, 50k, the whole layout, development harness): sequential SGD 26.8 s;
+parallel 26.6 s on 1 thread, 9.55 s on 4 and 8.56 s on 10 (0.32x the sequential time; target at
+most 1.25x: **met**).
+
+Accuracy (R11): `parallel_equals_sequential_bit_for_bit` and `tiny_graphs` compare the parallel
+layout with the sequential SGD's, bit for bit, on 1, 2, 3, 4, 8 and 10 threads, each with the
+production limits and with limits that force every path (phase A in parallel, the one-thread
+guard, many chunks an epoch). The graphs: random, three dimensions with self loops, one head a
+chunk, duplicate edges, negative rates 0 and 20, a star, tiny and empty graphs, and 0 epochs. A
+mutation (one chunk for the whole graph regardless of the limit) makes them fail. The 50k layout
+has digest `063002453e1468a6` and the 1M layout `cbb3ae8328baccc3` on every thread count
+measured (1, 2, 4, 10 at 50k; 4 and 10 at 1M), both equal to the sequential SGD's. The pbmc3k
+reproducibility tests and stored layouts are unchanged.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

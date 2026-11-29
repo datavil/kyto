@@ -7,12 +7,15 @@
 //! falling linearly. The powers of the squared distance come from kyto's own kernel
 //! (`umap_power`), not libm, so the layout has the same bits on every platform (R11).
 //!
-//! The order of the samples is the sequential one on any thread count, so the layout
-//! has the same bits on any thread count (R11). [`Schedule`] holds what each sample
-//! touches (its edge's ends, its negative targets), which depends only on the edges'
-//! counters and the generator states, never on positions.
+//! This is the sequential order, the reference: `umap_sgd_parallel` runs the same samples
+//! on any number of threads with the same bits (R11), through the same [`attract`] and
+//! [`repel`]. [`Schedule`] holds what each sample touches (its edge's ends, its negative
+//! targets), which depends only on the edges' counters and the generator states, never
+//! on positions.
 //!
 //! Does not: densMAP, output metrics other than Euclidean.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use kyto_error::KytoError;
 
@@ -117,6 +120,41 @@ pub(crate) struct Curve {
     pub(crate) powers: Powers,
 }
 
+/// Where the positions live: a plain slice on one thread, atomics (relaxed loads and
+/// stores, plain ones on aarch64 and x86) when units run on many.
+pub(crate) trait Positions {
+    fn get(&self, index: usize) -> f32;
+    fn set(&mut self, index: usize, value: f32);
+}
+
+impl Positions for &mut [f32] {
+    #[inline(always)]
+    fn get(&self, index: usize) -> f32 {
+        self[index]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: f32) {
+        self[index] = value;
+    }
+}
+
+/// The positions shared by the parallel runner's threads.
+#[derive(Clone, Copy)]
+pub(crate) struct Shared<'a>(pub(crate) &'a [AtomicU32]);
+
+impl Positions for Shared<'_> {
+    #[inline(always)]
+    fn get(&self, index: usize) -> f32 {
+        f32::from_bits(self.0[index].load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: f32) {
+        self.0[index].store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// umap's `clip`: the gradient bounded to `[-4, 4]`.
 #[inline(always)]
 fn clip(value: f64) -> f64 {
@@ -125,10 +163,10 @@ fn clip(value: f64) -> f64 {
 
 /// umap's `rdist`: the squared distance in `float32`.
 #[inline(always)]
-fn rdist(positions: &[f32], j: usize, k: usize, dim: usize) -> f32 {
+fn rdist<P: Positions>(positions: &P, j: usize, k: usize, dim: usize) -> f32 {
     let mut result = 0.0_f32;
     for axis in 0..dim {
-        let difference = positions[j * dim + axis] - positions[k * dim + axis];
+        let difference = positions.get(j * dim + axis) - positions.get(k * dim + axis);
         result += difference * difference;
     }
     result
@@ -136,7 +174,17 @@ fn rdist(positions: &[f32], j: usize, k: usize, dim: usize) -> f32 {
 
 /// An edge's attraction: both ends move.
 #[inline(always)]
-fn attract(positions: &mut [f32], curve: &Curve, j: usize, k: usize, alpha: f64) {
+pub(crate) fn attract<P: Positions>(
+    positions: &mut P,
+    curve: &Curve,
+    j: usize,
+    k: usize,
+    alpha: f64,
+) {
+    if curve.dim == 2 && j != k {
+        attract_plane(positions, curve, j, k, alpha);
+        return;
+    }
     let Curve { dim, a, b, .. } = *curve;
     let distance = rdist(positions, j, k, dim);
     let grad_coeff = if distance > 0.0 {
@@ -147,16 +195,52 @@ fn attract(positions: &mut [f32], curve: &Curve, j: usize, k: usize, alpha: f64)
     };
     for axis in 0..dim {
         let (head, tail) = (j * dim + axis, k * dim + axis);
-        let difference = positions[head] - positions[tail];
+        let difference = positions.get(head) - positions.get(tail);
         let grad = clip(grad_coeff * f64::from(difference));
-        positions[head] = (f64::from(positions[head]) + grad * alpha) as f32;
-        positions[tail] = (f64::from(positions[tail]) - grad * alpha) as f32;
+        positions.set(head, (f64::from(positions.get(head)) + grad * alpha) as f32);
+        positions.set(tail, (f64::from(positions.get(tail)) - grad * alpha) as f32);
     }
+}
+
+/// [`attract`] in two dimensions for `j != k`: the four coordinates are distinct, so each
+/// is read once, up front, and every operation is the loop's, in its order (12.12: the
+/// loads leave the dependent chain).
+#[inline(always)]
+fn attract_plane<P: Positions>(positions: &mut P, curve: &Curve, j: usize, k: usize, alpha: f64) {
+    let Curve { a, b, .. } = *curve;
+    let (j0, j1) = (positions.get(2 * j), positions.get(2 * j + 1));
+    let (k0, k1) = (positions.get(2 * k), positions.get(2 * k + 1));
+    let (d0, d1) = (j0 - k0, j1 - k1);
+    let mut distance = 0.0_f32;
+    distance += d0 * d0;
+    distance += d1 * d1;
+    let grad_coeff = if distance > 0.0 {
+        let (below, power) = curve.powers.both(distance);
+        -2.0 * a * b * below / (a * power + 1.0)
+    } else {
+        0.0
+    };
+    let grad = clip(grad_coeff * f64::from(d0));
+    positions.set(2 * j, (f64::from(j0) + grad * alpha) as f32);
+    positions.set(2 * k, (f64::from(k0) - grad * alpha) as f32);
+    let grad = clip(grad_coeff * f64::from(d1));
+    positions.set(2 * j + 1, (f64::from(j1) + grad * alpha) as f32);
+    positions.set(2 * k + 1, (f64::from(k1) - grad * alpha) as f32);
 }
 
 /// A negative sample's repulsion: only the head moves.
 #[inline(always)]
-fn repel(positions: &mut [f32], curve: &Curve, j: usize, k: usize, alpha: f64) {
+pub(crate) fn repel<P: Positions>(
+    positions: &mut P,
+    curve: &Curve,
+    j: usize,
+    k: usize,
+    alpha: f64,
+) {
+    if curve.dim == 2 {
+        repel_plane(positions, curve, j, k, alpha);
+        return;
+    }
     let Curve {
         dim, a, b, gamma, ..
     } = *curve;
@@ -171,9 +255,33 @@ fn repel(positions: &mut [f32], curve: &Curve, j: usize, k: usize, alpha: f64) {
     if grad_coeff > 0.0 {
         for axis in 0..dim {
             let (head, other) = (j * dim + axis, k * dim + axis);
-            let difference = positions[head] - positions[other];
+            let difference = positions.get(head) - positions.get(other);
             let grad = clip(grad_coeff * f64::from(difference));
-            positions[head] = (f64::from(positions[head]) + grad * alpha) as f32;
+            positions.set(head, (f64::from(positions.get(head)) + grad * alpha) as f32);
+        }
+    }
+}
+
+/// [`repel`] in two dimensions, each coordinate read once: only the head moves, and only
+/// when the distance is positive, so `k != j` and no write changes a later read.
+#[inline(always)]
+fn repel_plane<P: Positions>(positions: &mut P, curve: &Curve, j: usize, k: usize, alpha: f64) {
+    let Curve { a, b, gamma, .. } = *curve;
+    let (j0, j1) = (positions.get(2 * j), positions.get(2 * j + 1));
+    let (k0, k1) = (positions.get(2 * k), positions.get(2 * k + 1));
+    let (d0, d1) = (j0 - k0, j1 - k1);
+    let mut distance = 0.0_f32;
+    distance += d0 * d0;
+    distance += d1 * d1;
+    if distance > 0.0 {
+        let dist_squared = f64::from(distance);
+        let grad_coeff =
+            2.0 * gamma * b / ((0.001 + dist_squared) * (a * curve.powers.power(distance) + 1.0));
+        if grad_coeff > 0.0 {
+            let grad = clip(grad_coeff * f64::from(d0));
+            positions.set(2 * j, (f64::from(j0) + grad * alpha) as f32);
+            let grad = clip(grad_coeff * f64::from(d1));
+            positions.set(2 * j + 1, (f64::from(j1) + grad * alpha) as f32);
         }
     }
 }
@@ -187,7 +295,9 @@ pub(crate) fn learning_rate(initial_alpha: f64, epoch: usize, n_epochs: usize) -
     }
 }
 
-/// The SGD in the sequential order (one thread: every sample depends on the last).
+/// The SGD in the sequential order (one thread: every sample depends on the last), the
+/// reference the parallel runner is tested against.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn optimize_sequential(
     embedding: &mut [f32],
     schedule: &mut Schedule,
@@ -205,6 +315,7 @@ pub(crate) fn optimize_sequential(
         modulo,
         ..
     } = schedule;
+    let mut embedding = embedding;
     for epoch in 0..n_epochs {
         control.check()?;
         let alpha = learning_rate(initial_alpha, epoch, n_epochs);
@@ -215,10 +326,10 @@ pub(crate) fn optimize_sequential(
                 let Some(count) = edge.sample(current_epoch, rate) else {
                     continue;
                 };
-                attract(embedding, curve, j, edge.tail as usize, alpha);
+                attract(&mut embedding, curve, j, edge.tail as usize, alpha);
                 for _ in 0..count {
                     let k = Schedule::draw(state, modulo);
-                    repel(embedding, curve, j, k, alpha);
+                    repel(&mut embedding, curve, j, k, alpha);
                 }
             }
         }
