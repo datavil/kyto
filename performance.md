@@ -2294,6 +2294,230 @@ every step but one.
 **Not done:** B (cheaper explicit Metal maps). C is task 12.13 (not scheduled). The Metal
 exact-neighbour path stays for a named device.
 
+## Preprocessing on one thread (task 12.10, with 5.22 and 5.23)
+
+### Profile (phase 1, Nov 30, 2026)
+
+`samply` on `kyto_steps.py --child {qc_filter,hvg,pca} 1` on 12.1's 50k store (50,000 cells x
+20,000 genes, 71.2 million stored `float32` counts; 13 cell blocks of 4,096 cells x 20 gene
+blocks of 1,000 genes; `indices` and `data` in shards of 2^20 entries holding zstd-3 inner
+chunks of 2^16 entries), release build with line tables, at `1e5a3ea`. The machine was busy
+(1-minute load average 6 to 12; 12.7 running), so the proportions count, not the seconds.
+Profiles: `kyto-12-10/profiles` on the ZKT7 volume.
+
+**Where the passes are.** `explain()` and the store's provenance timings of the PCA prefix:
+
+| Prefix (1 thread) | Passes over the store | In-memory passes |
+|---|---|---|
+| `qc_filter` | 1 (read `counts`, QC, filters) | - |
+| `hvg` | 2: HVG statistics (QC, filters, normalize, `log1p` on all 20,000 genes), then the output pass (all of that again, then the HVG gene filter) | - |
+| `pca` | 3: HVG statistics, PCA's held-input pass (as the output pass, held), the output pass | 11 PCA passes over the held 2,000-gene input (8.7 million values) |
+
+So every pass decodes the whole `counts` layer again (71 million entries, 570 MB of `u32`
+indices and `f32` values), and a gene-filtered pass still normalizes and takes `log1p` of all
+20,000 genes before it drops 18,000 of them.
+
+**One store pass** (`qc_filter`, 1.73 CPU s over the reader and caller threads):
+
+| Part | Share | Notes |
+|---|---|---|
+| `ZSTD_decompressSequences` (+ FSE/HUF tables) | 34% + 2% | about 0.6 s a pass: decoding 570 MB at about 1 GB/s |
+| Joining tiles into the block (`read_parts_of` closure, `BlockPick::position`) | 10% + 4% | a selection lookup per entry, even when a gene pick covers its whole gene block |
+| `memmove` | 10% | zarrs' partial-shard reads copying decoded chunks out, and the join |
+| `__open` + `pread` | 9% + 1% | `FilesystemStore` opens the shard file on every read: 3 arrays x 20 tiles x 13 blocks, each also reading the shard's index |
+| `check_tile_rows`, `check_parts` | 4% + 3% | structure checks of each tile and each new block |
+
+A tile holds about 274,000 entries (4.2 inner chunks), and tile boundaries fall inside inner
+chunks, so the chunk at each boundary is decoded twice, once for each neighbouring tile: about
+20 of every 105 chunk decodes, so about a fifth of the zstd time.
+
+**The `hvg` prefix** (5.47 CPU s, 2 passes) adds, over two decodes: `Kernels::log1p` 10.6% (all
+71 million values in both passes), `GeneSelection::apply` 8.5% (the gene filter copies three
+layers, `counts`, `normalized` and `log1p`, from 20,000 genes down to 2,000), `check_parts` 7.0%
+(every block an operator builds is checked again, O(nnz)), `memset` 2.2% (the elementwise output
+is zero-filled before the kernel writes it), and `HvgAccumulator::fold` 3.6%. The elementwise
+step also copies the input's `indptr` and `indices` for each output layer.
+
+**The `pca` prefix** (13.4 CPU s under samply): the PCA folds are 43% of it,
+`fold_rows` closure #8 (the `X^T W` product: per gene part, each entry adds `value * w_row`, 60
+`f64`s, into its gene's row of the product, loaded and stored per entry) 20.8% and closure #5
+(the projection `w = x Q - mu^T Q`: each entry adds `value * Q[gene]` into the row's 60 `f64`s)
+16.1%, closure #7 (the sketch) 2.8%; faer's dense steps (Rayleigh-Ritz, `extend_basis`) about
+1.5%. Per product pass that is 2 x 8.7 million x 60 multiply-adds (1.05 G), nine passes: about
+1.6 s on one thread at about 6 G multiply-adds a second, well below what one core's NEON units
+can do; the inner loops are bound by loading and storing their 60 accumulators per entry.
+The store side is the other 57%: three decodes.
+
+**`rank_genes_groups` on one thread** (12.9's leftover, 0.103 s against scanpy's 0.079 s): the
+same read path on the `log1p` layer (zstd 75 ms, opens 20 ms, join 15 ms, `check_tile_rows`
+7 ms, `position` 5 ms a call).
+
+### Cause
+
+On one thread kyto pays for its store reads in every pass, and scanpy pays once (0.11 s to
+read the `.h5ad`, then everything runs on the matrix in memory). Three things make each kyto
+pass dearer than it has to be: the read path's overhead around zstd (one file open and one
+shard-index read per array per tile, boundary chunks decoded twice, a per-entry lookup in the
+join), copies and re-checks between operators, and normalize and `log1p` computed on genes that
+the gene filter right after them drops. PCA's in-memory passes are bound by memory traffic in
+their inner loops, not by arithmetic.
+
+### Options
+
+Expected gains are 1-thread seconds at 50k, from the profile's shares of 12.1's quiet times.
+
+| # | Option | Expected gain | Accuracy risk |
+|---|---|---|---|
+| A | **Read a cell block in one range per array.** The tiles of a cell block are adjacent in `indices` and `data` (tile `b * n_gene_blocks + g`), so read a run of selected gene blocks with one `indptr`, one `indices` and one `data` read instead of three per tile: no boundary chunk decoded twice, 3 opens a block instead of 60. In the join, a gene pick that covers its whole gene block copies its entries with an offset added (no `position` lookup per entry). On many threads, keep the parallelism by splitting a block's range at shard boundaries (fixed by the layout, not by the thread count). | zstd about -20% and opens about -90%, join about -60%: about -0.3 s a pass (of about 0.9), so about -0.6 s on `hvg` and -0.9 s on `pca`; `rank_genes_groups` about -35 ms | None: the same entries reach the same blocks; the checks stay (`check_tile_indptr`, `check_tile_rows` per tile, run on the slices of the joined read) |
+| B | **Fewer copies and re-checks between operators.** The elementwise step writes its output without zero-filling it first, and the blocks an operator builds from an already checked block (elementwise outputs, gene and cell selections) skip `check_parts`' O(nnz) walk (kept as a `debug_assert`, and kept in full for blocks from outside the pipeline). | about -0.15 s a pass after the first operator: about -0.3 s on `hvg` | None: same values; a structural bug in an operator would be caught by the debug builds the tests run in, not by the release build |
+| C | **Normalize and `log1p` only the genes the next gene filter keeps.** When the gene filter follows the elementwise step in a pass (the output pass, PCA's held-input pass), compute normalize's per-cell totals on the full row as now, then select the kept genes of the input layer, then divide and `log1p` only those: one layer selected instead of three, `log1p` on 8.7 million values instead of 71 million. Inside the executor's block chain; the plan, `explain()` and the outputs stay as they are. | about -0.35 s per filtered pass: -0.35 s on `hvg`, -0.7 s on `pca` | None: the totals sum the same values in the same order, and each kept value goes through the same division and `log1p`; outputs bit-identical |
+| D | **PCA's inner loops on registers.** The projection walks a row's entries once per chunk of 8 columns, the chunk's accumulators in registers (each column's sum still adds the row's entries in gene order). The `X^T W` product walks each held leaf by gene (a gene-major copy of the leaf's entries, rows in cell order, built once when the input is held), so a gene's 60 accumulators stay in registers over its entries, each still adding its terms in cell order. | the nine product passes from about 1.6 s to about 0.6 to 0.8 s | None: every sum adds the same terms in the same order (column chunks are independent sums), so the embedding and loadings are bit-identical. The gene-major copy adds the held input's size again (70 MB at 50k), counted in `estimate()`'s held size |
+| E | **Hold the stream's decoded input across passes** (as 5.12 holds PCA's input): the HVG statistics pass keeps the filtered cells' `counts`, so the output pass and PCA's held-input pass read memory, not the store. | one or two decodes fewer: about -0.5 s on `hvg`, -1.0 s on `pca` after A to C | None for the bits; it trades memory: about +570 MB at 50k (peak RSS from about 480 MB to about 1.05 GB, against scanpy's 3.5 GB), held only when it fits the memory limit (at 1M cells it never does). **A design choice for the user, not proposed by default** |
+| F | Store format: `u16` local indices (gene blocks are 1,000 wide), a byte-shuffle or delta filter before zstd, or another codec. | zstd time perhaps halved | A `format_version` change, every store rewritten: out of scope here; a note for 10.4 (tile study) |
+
+### Recommended order
+
+1. **A** (store read path; also the `rank_genes_groups` leftover), then **B**, then **C**,
+   measuring after each.
+2. **D** (PCA folds), independent of 1.
+3. **E** only if the `hvg` prefix is still above its 1.5 s target after 1, and only on the
+   user's word, because it raises peak memory.
+4. F not taken here.
+
+Tests: today's outputs (the `pca` prefix's store through `sink_zarr`: every layer, table and
+embedding; the HVG table; the `rank_genes_groups` frames) saved from `1e5a3ea` and compared
+byte for byte after each change at 1, 4 and 10 threads; the store reader's tests (corrupt tiles,
+selections, split blocks, counted tile reads, the remote store suite) unchanged.
+
+### Proposed stop condition
+
+- **Targets** (`kyto_steps.py`, 50k, median of 3, quiet machine; 5.22's and 5.23's Done-whens):
+  the `hvg` prefix (QC through HVG) at most **1.5 s on 1 thread**; the HVG step at most 1.2x
+  scanpy's on 4 threads; the PCA step (the `pca` prefix minus the `hvg` prefix) at most **2.3 s
+  on 1 thread**; `rank_genes_groups` t-test at most **0.090 s on 1 thread** (12.9's leftover);
+  4 and 10 thread times of every step no slower than 12.1's (within 5%); outputs bit-identical
+  to `1e5a3ea`'s at 1, 4 and 10 threads; 200k cells run at 1, 4 and 10 threads and recorded.
+- **Time box:** one working day for A to D. If it runs out, what is done and keeps the bits is
+  taken and the rest goes back as a note. E only with the user's approval.
+- Expected: A + B + C bring the `hvg` prefix from 2.80 s to about 1.5 to 1.6 s (so the 1.5 s
+  target may need E), the PCA step from 2.91 s to about 1.3 s, QC + filters from 0.88 s to
+  about 0.55 s.
+
+### Approval and what was done (phase 3)
+
+The user approved "A-D, E only if needed (Recommended)" with the stop condition and time box
+above (Nov 30). After A to C missed the `hvg` target, the user approved E ("Yes, do E
+(Recommended)"): hold only when it fits the memory limit, keep the bits identical, and record
+peak RSS at 50k and 200k.
+
+- **A** (`kyto-store/src/tile_reader.rs`): a cell block's adjacent selected tiles are read as
+  one run. Each run is one `indptr` read, then `indices` and `data` split only at their shard
+  boundaries. Each shard's piece is read in parallel, so a run never holds zarrs' decoded
+  bytes and the converted values of more than one shard at once (reading a whole run in one
+  call raised the 1-thread peak RSS by 34 to 68 MB). The per-tile checks run on the run's
+  slices. A gene pick covering its whole gene block copies a row's entries with an offset
+  added (`BlockPick::range_shift`).
+- **B** (`kyto-exec/src/elementwise.rs`, `kyto-store/src/cell_block.rs`): a mapped layer's
+  structure is checked against its input's with two `memcmp`s
+  (`CellBlock::from_parts_like`) instead of the O(nnz) walk.
+- **C** (`elementwise.rs`, `block_stream.rs`): when per-cell maps are followed by a gene
+  selection, normalize's per-cell divisors are computed on the full rows, then the kept genes
+  of the input layer are selected, and only those are divided and `log1p`-ed
+  (`ElementwiseMaps::apply_then_select`). It falls back to maps-then-selection on the GPU,
+  when a map's input was written earlier in the pass, or when a layer is missing.
+- **D, tried and not taken.** Three variants of PCA's inner loops on registers. All gave the
+  same bits and all were slower than 5.15's loops (PCA stage, 1 thread, A/B alternated):
+  - a gene-major copy of each leaf with 60 register accumulators: 2.77 s against 2.24 s;
+  - register-blocked projection on a 64-byte aligned column copy: 2.40 against 2.34;
+  - `GENES_PER_PART=64`: 2.58 against 2.26.
+
+  Without FMA contraction (which would change the bits), the loops are bound by
+  floating-point adds and by the L2 traffic 5.15 already tiled for. The products stay as
+  they are.
+- **E** (`kyto-exec/src/held_store.rs`, `kyto-plan/src/physical_plan.rs`): a plan that passes
+  over the store more than once holds the scanned layers in the scan, as read
+  (`Execution::holds_input` of a scan; `explain()` shows `input held` on the `SCAN` line).
+  - The store is read once. Every later pass (statistics passes, held inputs' reads, the
+    output's stream) copies its blocks from the held ones into its pool's buffers, in the
+    window's parallel map, and runs its operators on them. These are the same blocks in the
+    same order, so the bits are the same.
+  - Held only when the held bytes are at most `PhysicalOptions::hold_store_bytes`. The held
+    bytes are `estimate()`'s held memory: every scanned layer's `nnz x (4 + value bytes)`,
+    plus 16 bytes a cell and 512 a block.
+  - The default cap is 4 GiB, fixed so that `explain()` is the same on every machine. 50k
+    cells hold 0.57 GB and 200k hold 2.3 GB; 1M cells stream every pass from the store.
+  - Under a `memory_limit`, held only when the plan fits with it at the blocks given.
+    Otherwise the fit runs as before, with the store read on every pass.
+  - The blocks are held before any operator, so QC and the cell filter run again in each
+    pass (a few percent of a pass). Holding only the cells the filter keeps would save
+    little, since the benchmark's filter keeps most cells, and would tie the held blocks to
+    one operator prefix.
+
+### Results (Nov 30, 2026)
+
+**Method.** The user's busy-machine rule (Nov 30): the before build (`1e5a3ea`), the after
+build and scanpy are interleaved run by run, 5 repeats each at 50k and 3 at 200k. The
+1-minute load ran from 3 to 20, since another session's test gate shared the machine, and
+one run of 145 at 50k was dropped for a load swing above 3. Each run records its own seconds
+(`kyto_steps.py --child`, one prefix per process), the child's CPU time and the peak RSS.
+The stop condition is judged on the median after/before ratio applied to the quiet
+baseline measured before the change (`1e5a3ea`, load 2.9 to 6.6, with 12.1's harness;
+it agrees with 12.1's own table within 5%). The CPU-time ratio
+(user + sys) agrees within 0.03 on every 1-thread row. Scripts: `kyto-12-10/scratch/interleave_runs.py`
+and `analyse.py` on the ZKT7 volume. Outputs are bit-identical to `1e5a3ea`'s at 1, 4 and
+10 threads: 765 files, the `hvg` and `pca` prefixes' stores and the `rank_genes_groups` frames.
+
+50k cells (`kyto_steps.py` prefixes; "quiet" is the baseline times the ratio):
+
+| Threads | Measure | Before (quiet) | Ratio after/before (wall, CPU) | After (quiet x ratio) | Peak RSS before -> after |
+|---|---|---|---|---|---|
+| 1 | `qc_filter` prefix | 0.903 s | 0.811, 0.825 | **0.73 s** | 353 -> 354 MB |
+| 1 | `hvg` prefix | 2.781 s | 0.534, 0.547 | **1.49 s** (target 1.5) | 471 -> 934 MB |
+| 1 | PCA step (`pca` - `hvg`) | 2.94 s | 0.681 | **2.00 s** (target 2.3) | 599 -> 1,093 MB |
+| 1 | `rank_genes_groups` t-test | 0.103 s | 0.894 | **0.092 s** (target 0.090) | 103 -> 110 MB |
+| 4 | `qc_filter` prefix | 0.289 s | 0.861, 0.836 | 0.25 s | 558 -> 682 MB |
+| 4 | `hvg` prefix | 0.974 s | 0.647, 0.582 | 0.63 s | 818 -> 1,407 MB |
+| 4 | PCA step | 1.063 s | 0.746 | 0.79 s | 851 -> 1,511 MB |
+| 4 | `rank_genes_groups` t-test | 0.047 s | 0.979 | 0.046 s | 127 -> 134 MB |
+| 10 | `qc_filter` prefix | 0.222 s | 0.995, 0.855 | 0.22 s | 489 -> 629 MB |
+| 10 | `hvg` prefix | 0.758 s | 0.603, 0.616 | 0.46 s | 713 -> 1,286 MB |
+| 10 | PCA step | 0.831 s | 0.936 | 0.78 s | 810 -> 1,278 MB |
+| 10 | `rank_genes_groups` t-test | 0.042 s | 0.976 | 0.041 s | 136 -> 135 MB |
+
+- **HVG step at 4 threads against scanpy**, interleaved in one group: kyto 0.342 s, scanpy
+  0.465 s (0.74x; it was 1.34x before in the same group), within the 1.2x target. scanpy
+  in that group: QC 0.433 s, normalize 0.182 s, PCA 2.023 s, peak RSS about 3.5 GB.
+- **200k cells** (12.7's store, read-only; 5 interleaved rounds, 5 of 60 runs dropped).
+  These ran beside this task's own test gate (load 1.7 to 24), so the wall ratios are
+  noisier than the CPU-time ratios. An earlier run of 3 rounds at a load of 5 to 12 gave
+  wall ratios of 0.53 to 0.73.
+
+  | Prefix | Threads | Before | After | Ratio (wall, CPU) | Peak RSS before -> after |
+  |---|---|---|---|---|---|
+  | `hvg` | 1 | 12.29 s | 7.52 s | 0.612, 0.594 | 517 -> 2,710 MB |
+  | `pca` | 1 | 25.16 s | 15.86 s | 0.631, 0.632 | 918 -> 3,114 MB |
+  | `hvg` | 4 | 5.32 s | 2.90 s | 0.546, 0.562 | 866 -> 3,937 MB |
+  | `pca` | 4 | 9.26 s | 6.25 s | 0.675, 0.624 | 1,345 -> 4,379 MB |
+  | `hvg` | 10 | 3.46 s | 3.20 s | 0.925, 0.602 | 758 -> 3,066 MB |
+  | `pca` | 10 | 8.10 s | 5.92 s | 0.731, 0.676 | 1,209 -> 3,400 MB |
+
+**Stop condition.**
+- Met:
+  - the `hvg` prefix at 1.49 s against 1.5 s (1.52 s by the CPU-time ratio, so at the edge);
+  - the PCA step at 2.00 s against 2.3 s;
+  - the HVG step at 0.74x scanpy at 4 threads;
+  - every 4- and 10-thread time is no slower (ratios 0.60 to 0.995);
+  - the bits are identical.
+- Missed: `rank_genes_groups` t-test at 1 thread, 0.092 s against 0.090 s (scanpy 0.079 s).
+  Its remaining time is zstd decoding of the `log1p` layer, which only F (a store format
+  change, 10.4) addresses.
+
+**Memory.** E roughly doubles the 1-thread peak at 50k (to 0.93 to 1.1 GB, against
+scanpy's 3.5 GB). At 200k it reaches 2.7 to 4.4 GB: the held store is 2.3 GB.
+`hold_store_bytes` (4 GiB by default) and `memory_limit` bound it, and 1M cells never
+hold it. A run that must stay small passes `memory_limit`, which drops the held store
+first.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

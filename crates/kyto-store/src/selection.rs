@@ -74,6 +74,21 @@ impl BlockPick {
         Some(self.first_position + offset)
     }
 
+    /// For a range of local positions `start..end`: the entries `low..high` of the
+    /// strictly increasing local positions `row` that it selects, and the shift that
+    /// maps each to its position in the selection (`local + shift`, wrapping, equals
+    /// [`BlockPick::position`]); `None` for a list.
+    pub(crate) fn range_shift(&self, row: &[u32]) -> Option<(usize, usize, u32)> {
+        let Picks::Range { start, end } = self.picks else {
+            return None;
+        };
+        let low = row.partition_point(|&local| local < start);
+        let high = low + row[low..].partition_point(|&local| local < end);
+        // position = first_position + local - start < n_genes <= 2^32 - 1.
+        let shift = (self.first_position as u32).wrapping_sub(start);
+        Some((low, high, shift))
+    }
+
     /// The selected local positions, increasing.
     pub(crate) fn locals(&self) -> Vec<u32> {
         match &self.picks {
@@ -242,6 +257,33 @@ mod tests {
             first_position,
             picks: Picks::Range { start, end },
         }
+    }
+
+    #[test]
+    fn range_shift_maps_entries_as_position_does() {
+        // Task 12.10: a range pick's entries of a row are one run, each at local + shift.
+        let pick = range(2, 7, 3, 6);
+        let row = [0, 2, 3, 5, 6, 9];
+        let (low, high, shift) = pick.range_shift(&row).unwrap();
+        assert_eq!((low, high), (2, 4));
+        for (at, &local) in row.iter().enumerate() {
+            let expected = pick.position(local);
+            let shifted = (low..high)
+                .contains(&at)
+                .then(|| u64::from(local.wrapping_add(shift)));
+            assert_eq!(shifted, expected, "local {local}");
+        }
+        // A pick starting after its first position (shift wraps) and an empty row.
+        let early = range(0, 0, 4, 8);
+        let (low, high, shift) = early.range_shift(&[5]).unwrap();
+        assert_eq!((low, high, 5_u32.wrapping_add(shift)), (0, 1, 1));
+        assert_eq!(early.range_shift(&[]), Some((0, 0, 0_u32.wrapping_sub(4))));
+        let list = BlockPick {
+            block: 0,
+            first_position: 0,
+            picks: Picks::List(vec![1, 3]),
+        };
+        assert_eq!(list.range_shift(&[1, 3]), None);
     }
 
     #[test]

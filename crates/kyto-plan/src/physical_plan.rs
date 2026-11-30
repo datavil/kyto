@@ -29,6 +29,13 @@
 //! statistics pass (`scale`, a median `normalize_total`, `scrublet`, which gathers its
 //! rows in its one pass anyway) have no pass to save: their apply pass is the output's
 //! stream.
+//! **The held store (task 12.10).** A plan that passes over the store more than once
+//! (counted as the estimate counts them, held inputs read once) holds the scanned
+//! layers in the scan, as read, when they take at most
+//! [`PhysicalOptions::hold_store_bytes`] ([`DEFAULT_HOLD_STORE_BYTES`]): the store is
+//! read once and every pass, held inputs' reads included, streams from the held blocks
+//! through the nodes below, with the same bits (kyto-exec's `held_store.rs`). Under a
+//! memory limit it is held only if the plan fits with it at the blocks given.
 //! Blocks hold the store's cell block size (`C`, `schema.json` `tiling`) rows, or
 //! fewer with [`PhysicalOptions::max_block_cells`] (task 5.5), and every gene read.
 //! With more blocks in flight than [`PhysicalOptions::store_blocks_in_flight`] (a run on
@@ -78,6 +85,12 @@ pub const PCA_POWER_ITERATIONS: u32 = 9;
 /// in flight of this many store cell blocks (task 5.14).
 pub const DEFAULT_BLOCKS_IN_FLIGHT: NonZeroU64 = NonZeroU64::new(2).expect("2 is not zero");
 
+/// The most bytes a scan holds the store's layers in by default (task 12.10,
+/// [`PhysicalOptions::hold_store_bytes`]): 4 GiB, a fixed size so a plan explains the
+/// same on every machine. The 50k-cell benchmark holds 0.57 GB, 200k cells 2.3 GB;
+/// 1 million cells (11 GB) stream every pass from the store.
+pub const DEFAULT_HOLD_STORE_BYTES: u64 = 4 << 30;
+
 /// The choices the physical plan is built with.
 ///
 /// [`Default`] streams [`DEFAULT_BLOCKS_IN_FLIGHT`] blocks at once;
@@ -99,6 +112,13 @@ pub struct PhysicalOptions {
     /// read the store once (task 5.12); `false` streams every pass from the store.
     /// [`PhysicalPlan::within_memory_limit`] turns it off when holding does not fit.
     pub hold_inputs: bool,
+    /// At most this many bytes of the store's layers (the estimate's held memory of the
+    /// scan) a scan holds in memory when the plan passes over the store more than once
+    /// (task 12.10, a scan's [`Execution::holds_input`]): the store is read once and
+    /// every pass streams from the held blocks. 0, or [`PhysicalOptions::hold_inputs`]
+    /// `false`, reads the store on every pass.
+    /// [`PhysicalPlan::within_memory_limit`] holds them only if the plan still fits.
+    pub hold_store_bytes: u64,
     /// At most the cells of this many store cell blocks in flight (task 5.14): with
     /// `Some(n)` and more than `n` [`PhysicalOptions::blocks_in_flight`], every scan
     /// streams blocks of at most `ceil(n x C / blocks_in_flight)` cells (`C` the
@@ -114,6 +134,7 @@ impl Default for PhysicalOptions {
             blocks_in_flight: DEFAULT_BLOCKS_IN_FLIGHT,
             max_block_cells: None,
             hold_inputs: true,
+            hold_store_bytes: DEFAULT_HOLD_STORE_BYTES,
             store_blocks_in_flight: None,
         }
     }
@@ -220,7 +241,9 @@ impl Execution {
     }
 
     /// Whether it holds its input in memory (task 5.12): the input streams from the
-    /// store once and its statistics passes run over the held blocks.
+    /// store once and its statistics passes run over the held blocks. For a scan
+    /// (task 12.10): the store's layers are read once and held, and every pass of the
+    /// plan streams from them.
     pub fn holds_input(&self) -> bool {
         self.holds_input
     }
@@ -301,10 +324,37 @@ impl PhysicalPlan {
             );
             executions.push(execution(node, options, cells, placement));
         }
-        Self {
+        let mut plan = Self {
             optimized,
             executions,
             options,
+        };
+        plan.hold_store();
+        plan
+    }
+
+    /// Hold the store's layers in the scan (task 12.10) when holding is allowed
+    /// ([`PhysicalOptions::hold_inputs`]), the plan passes over the store more than
+    /// once and they take at most [`PhysicalOptions::hold_store_bytes`].
+    fn hold_store(&mut self) {
+        if !self.options.hold_inputs
+            || self.options.hold_store_bytes == 0
+            || self.streamed_passes() < 2
+        {
+            return;
+        }
+        let limit = u128::from(self.options.hold_store_bytes);
+        for index in 0..self.executions.len() {
+            if !matches!(
+                self.optimized.nodes()[index].operation(),
+                Operation::Scan { .. }
+            ) {
+                continue;
+            }
+            let bytes = self.held_store_bytes(index);
+            if bytes > 0 && bytes <= limit {
+                self.executions[index].holds_input = true;
+            }
         }
     }
 

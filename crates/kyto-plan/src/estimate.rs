@@ -15,7 +15,9 @@
 //! whatever its statistics passes: it saves the others
 //! ([`CostEstimate::passes_saved`]). One more, final pass delivers what
 //! the outputs read from the stream: a layer, or a member written in a streamed node's
-//! apply pass (a `with_cells` column computed from the matrix).
+//! apply pass (a `with_cells` column computed from the matrix). A scan holding the
+//! store's layers (task 12.10) reads the store once for all of those passes, and saves
+//! the others.
 //!
 //! **Bytes read** are the decoded bytes of the tiles each pass reads (format.md §4.7):
 //! per layer the scan reads, `nnz x (4 + value bytes)` of `indices` and `data`,
@@ -95,7 +97,10 @@
 //! entries at the node's input, `nnz x (4 + value bytes)`, and per cell its `indptr`
 //! entry and table position (16 bytes), and per block [`HELD_BLOCK_BYTES`] (one more
 //! `indptr` entry, the 64-byte lines its three buffers round up to and the block's
-//! bookkeeping); counted resident (an upper bound: it is freed when the node's passes
+//! bookkeeping). A scan holding the store (task 12.10) keeps every layer it reads, as
+//! read: per layer `nnz x (4 + value bytes)`, 8 bytes per cell (`indptr`) and
+//! [`HELD_BLOCK_BYTES`] per block, and 8 bytes per cell (its table position); both
+//! counted resident (an upper bound for a node: it is freed when its passes
 //! end).
 //!
 //! The scan's terms are the reader's (`kyto_store::LayerReader`) as it allocates today;
@@ -299,13 +304,10 @@ impl PhysicalPlan {
         let schemas = node_schemas(nodes);
         let in_flight = u128::from(self.options().blocks_in_flight.get());
 
-        let mut statistics_passes = 0_u32;
-        let mut passes_saved = 0_u32;
         let mut held = 0_u128;
         let mut pass_bytes = 0_u128;
         let mut opening = 0_u128;
         let mut resident = 0_u128;
-        let mut streamed_writes = Vec::new();
         // Per block in flight: the scan's reading of its tiles, then the joined
         // layers with every layer the streamed nodes write (task 5.5: not at once).
         let mut scan_reading = 0_u128;
@@ -348,16 +350,11 @@ impl PhysicalPlan {
         for (index, ((node, execution), schema)) in
             nodes.iter().zip(executions).zip(&schemas).enumerate()
         {
-            statistics_passes = statistics_passes.saturating_add(execution.statistics_passes());
-            passes_saved = passes_saved.saturating_add(execution.passes_saved());
             let input = node.input().map(|input| &schemas[input]);
             let Blocks::Cells(cell_block_size) = execution.blocks() else {
                 resident += node_resident(node, schema, input);
                 continue;
             };
-            if execution.apply_pass() && index > 0 {
-                streamed_writes.extend(node.writes());
-            }
             let sizes = BlockSizes::new(schema, input, cell_block_size);
             if execution.holds_input() {
                 held += held_input_bytes(node, input.unwrap_or(schema), &sizes);
@@ -568,18 +565,7 @@ impl PhysicalPlan {
         }
         block += once;
 
-        let reads_stream = self.optimized().outputs().iter().any(|output| {
-            output.reads().iter().any(|member| {
-                matches!(member, Member::Layer(_)) || streamed_writes.contains(member)
-            })
-        });
-        let streams = nodes
-            .iter()
-            .zip(executions)
-            .any(|(_, execution)| matches!(execution.blocks(), Blocks::Cells(_)));
-        let passes = statistics_passes
-            .saturating_sub(passes_saved)
-            .saturating_add(u32::from(reads_stream && streams));
+        let (passes, passes_saved) = self.store_passes();
         let tables = TableReads::new(nodes);
         CostEstimate {
             passes,
@@ -594,6 +580,76 @@ impl PhysicalPlan {
 }
 
 impl PhysicalPlan {
+    /// Passes over the store with every scan reading the store on each (held inputs
+    /// read once), and the passes those held inputs save (the module doc).
+    fn streamed_store_passes(&self) -> (u32, u32) {
+        let nodes = self.optimized().nodes();
+        let executions = self.executions();
+        let mut statistics_passes = 0_u32;
+        let mut passes_saved = 0_u32;
+        let mut streamed_writes = Vec::new();
+        for (index, (node, execution)) in nodes.iter().zip(executions).enumerate() {
+            statistics_passes = statistics_passes.saturating_add(execution.statistics_passes());
+            passes_saved = passes_saved.saturating_add(execution.passes_saved());
+            if matches!(execution.blocks(), Blocks::Cells(_)) && execution.apply_pass() && index > 0
+            {
+                streamed_writes.extend(node.writes());
+            }
+        }
+        let reads_stream = self.optimized().outputs().iter().any(|output| {
+            output.reads().iter().any(|member| {
+                matches!(member, Member::Layer(_)) || streamed_writes.contains(member)
+            })
+        });
+        let streams = executions
+            .iter()
+            .any(|execution| matches!(execution.blocks(), Blocks::Cells(_)));
+        let passes = statistics_passes
+            .saturating_sub(passes_saved)
+            .saturating_add(u32::from(reads_stream && streams));
+        (passes, passes_saved)
+    }
+
+    /// Passes over the store with every scan reading it on each pass: what holding the
+    /// store would save (task 12.10, `physical_plan.rs`).
+    pub(crate) fn streamed_passes(&self) -> u32 {
+        self.streamed_store_passes().0
+    }
+
+    /// Passes over the store and the passes held inputs and a held store save: a scan
+    /// holding the store's layers (task 12.10) reads the store once for all of them.
+    fn store_passes(&self) -> (u32, u32) {
+        let (passes, saved) = self.streamed_store_passes();
+        let holds_store =
+            self.optimized()
+                .nodes()
+                .iter()
+                .zip(self.executions())
+                .any(|(node, execution)| {
+                    execution.holds_input() && matches!(node.operation(), Operation::Scan { .. })
+                });
+        if holds_store && passes > 1 {
+            (1, saved.saturating_add(passes - 1))
+        } else {
+            (passes, saved)
+        }
+    }
+
+    /// Bytes the scan at `index` holds when it holds the store's layers (task 12.10):
+    /// [`held_input_bytes`] of its layers at its blocks.
+    pub(crate) fn held_store_bytes(&self, index: usize) -> u128 {
+        let nodes = self.optimized().nodes();
+        let Blocks::Cells(cells) = self.executions()[index].blocks() else {
+            return 0;
+        };
+        let Operation::Scan { plan, .. } = nodes[index].operation() else {
+            return 0;
+        };
+        let schema = plan.output_schema();
+        let sizes = BlockSizes::new(schema, None, cells);
+        held_input_bytes(&nodes[index], schema, &sizes)
+    }
+
     /// Bytes of one block of each output's streamed layers, the block a consumer of
     /// the stream holds while the next window is computed, and its layers.
     fn held_blocks(&self, schemas: &[PlanSchema]) -> (u128, u128) {
@@ -689,8 +745,22 @@ fn held_block_bytes(sizes: &BlockSizes, nnz: u64, dtype: LayerDtype) -> u128 {
 /// input (`input`), each cell's `indptr` entry and table position, and
 /// [`HELD_BLOCK_BYTES`] per block (module doc).
 fn held_input_bytes(node: &OptimizedNode, input: &PlanSchema, sizes: &BlockSizes) -> u128 {
-    let Operation::Node(plan) = node.operation() else {
-        return 0;
+    let plan = match node.operation() {
+        // The held store (task 12.10): every scanned layer's entries and row pointers,
+        // its blocks' bookkeeping, and each cell's table position once.
+        Operation::Scan { plan, reads } => {
+            let store = plan.root().schema();
+            return scanned_layers(&store.layers, reads)
+                .map(|layer| {
+                    u128::from(layer.nnz) * (4 + layer_value_bytes(layer.dtype))
+                        + sizes.n_cells * 8
+                        + sizes.n_blocks * u128::from(HELD_BLOCK_BYTES)
+                })
+                .sum::<u128>()
+                + sizes.n_cells * 8;
+        }
+        Operation::Node(plan) => plan,
+        Operation::Fused { .. } => return 0,
     };
     let Plan::CrossCell(cross_cell) = plan.as_ref() else {
         return 0;

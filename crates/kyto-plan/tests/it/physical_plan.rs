@@ -336,7 +336,7 @@ fn passes_and_blocks_print_on_each_line() {
 #3 NEIGHBORS "X_pca" -> "distances", "connectivities" n_neighbors=15 metric=Euclidean search=Exact seed=0 <- #2 (node 3) [device=cpu passes=0 in memory]
 #2 WITH_DEFAULT_LAYER "norm" <- #1 (node 2) [device=cpu passes=0 no data]
 #1 NORMALIZE_TOTAL "counts" -> "norm" target_sum=median <- #0 (node 1) [device=cpu passes=2 (statistics=1 apply=1) blocks=4096 cells]
-#0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca] (node 0) [device=cpu passes=1 blocks=4096 cells]"#
+#0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca] (node 0) [device=cpu passes=1 blocks=4096 cells input held]"#
     );
 }
 
@@ -382,11 +382,11 @@ output #12 reads [cells:leiden]
 #7 FILTER_CELLS cell_column('score') > -2.0 <- #6 (node 3) [device=cpu passes=1 blocks=4096 cells]
 #6 LOG1P "norm" -> "logn" <- #5 (node 2) [device=cpu passes=1 blocks=4096 cells]
 #5 NORMALIZE_TOTAL "counts" -> "norm" target_sum=median <- #4 (node 1) [device=cpu passes=2 (statistics=1 apply=1) blocks=4096 cells]
-#4 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells]
+#4 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells input held]
 #3 FILTER_CELLS cell_column('score') > -2.0 <- #2 (node 3) [device=cpu passes=1 blocks=4096 cells]
 #2 LOG1P "norm" -> "logn" <- #1 (node 2) [device=cpu passes=1 blocks=4096 cells]
 #1 NORMALIZE_TOTAL "counts" -> "norm" target_sum=median <- #0 (node 1) [device=cpu passes=2 (statistics=1 apply=1) blocks=4096 cells]
-#0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells]"#
+#0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:highly_variable, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells input held]"#
     );
     let after = physical_plan(&outputs, OptimizeOptions::ALL, PhysicalOptions::default());
     let text = after.to_string();

@@ -351,18 +351,30 @@ fn counted_store(backend: Backend) -> (tempfile::TempDir, Arc<Counted>, LayerRea
 }
 
 /// Check that streaming read exactly the tiles `cell_blocks x gene_blocks` of the
-/// dense store: per tile one `indptr` shard index lookup plus its inner chunk (exact
-/// counts), and for `indices` and `data` exactly the inner chunks overlapping those
-/// tiles' entries, with shard index lookups only on shards read for entries.
+/// dense store: each inner chunk of their `indptr` once, with one shard index lookup
+/// per run of adjacent gene blocks read together (task 12.10; none when a run is the
+/// whole shard, read in one piece), and for `indices` and `data` exactly the inner
+/// chunks overlapping those tiles' entries, with shard index lookups only on shards
+/// read for entries.
 fn assert_read_tiles(parts: &Parts, cell_blocks: &[u64], gene_blocks: &[u64]) {
+    let n_gene_blocks = TileGrid::new(N_CELLS, N_GENES, TILING)
+        .unwrap()
+        .n_gene_blocks();
     let mut indptr = BTreeMap::new();
     let mut ranges = Vec::new();
     for &b in cell_blocks {
+        let shard = format!("{b}/0/0");
+        let runs = gene_blocks
+            .iter()
+            .enumerate()
+            .filter(|&(at, &g)| at == 0 || gene_blocks[at - 1] + 1 != g)
+            .count();
+        if !gene_blocks.is_empty() && gene_blocks.len() as u64 != n_gene_blocks {
+            *indptr.entry((shard.clone(), ShardPart::Index)).or_default() += runs;
+        }
         for &g in gene_blocks {
-            let shard = format!("{b}/0/0");
-            *indptr.entry((shard.clone(), ShardPart::Index)).or_default() += 1;
             *indptr
-                .entry((shard, ShardPart::Inner(g as usize)))
+                .entry((shard.clone(), ShardPart::Inner(g as usize)))
                 .or_default() += 1;
             ranges.push(dense_tile_range(b, g));
         }
@@ -462,6 +474,8 @@ fn cell_selection_skips_cell_blocks_and_genes_in_two_blocks_read_two() {
 
 #[test]
 fn every_tile_is_read_once_for_a_full_read() {
+    // Each cell block's tiles in one read per array (task 12.10): every inner chunk
+    // decoded once, also those a tile boundary crosses.
     for backend in backends() {
         let (dir, storage, reader) = counted_store(backend);
         let blocks = collect(&reader, &AxisSelection::All, &AxisSelection::All, 3);

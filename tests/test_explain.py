@@ -107,7 +107,7 @@ def test_text_snapshot(store: Path) -> None:
         " [device=cpu passes=2 (statistics=1 apply=1) blocks=4096 cells]\n"
         '  #1 WITH_DEFAULT_LAYER "counts" <- #0 (node 1) [device=cpu passes=0 no data]\n'
         '  #0 SCAN "<store>" (2 cells x 3 genes) reads [layer:counts, genes:feature_type,'
-        " genes:symbol] (node 0) [device=cpu passes=1 blocks=4096 cells]"
+        " genes:symbol] (node 0) [device=cpu passes=1 blocks=4096 cells input held]"
     )
 
 

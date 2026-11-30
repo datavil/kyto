@@ -11,7 +11,9 @@
 //! 5.5's smaller blocks). A stream given [`BlockBuffers`] ([`CellBlocks::with_buffers`],
 //! kyto-exec's block pool) joins its blocks into buffers taken from them, so a stream
 //! whose consumer gives its blocks back allocates no new block buffers once they have
-//! grown (task 5.18).
+//! grown (task 5.18). The tiles of adjacent gene blocks of a cell block are read together,
+//! one read per array, so each inner chunk is decoded once and each shard opened once
+//! (task 12.10).
 //! Does not: resolve names, evaluate predicates, plan or choose a block size for a
 //! memory limit (tasks 3.x, 4.x, 5.5); it takes plain, canonical position selections.
 //! Never writes.
@@ -68,13 +70,30 @@ pub struct SelectedBlock {
     pub block: CellBlock,
 }
 
-/// One read tile: its `indptr` row and the entries of the rows read (format.md §4.3).
-struct Tile<T> {
+/// The tiles of a run of adjacent gene blocks of one cell block, read together
+/// (task 12.10): their `indptr` rows and the entries of the rows read, one read per
+/// array (format.md §4.3). A run's tiles are adjacent in `indices` and `data`
+/// (tile `b * n_gene_blocks + g`), so reading them at once decodes each inner chunk once
+/// and opens each shard once, where reading tile by tile decoded the chunk at every
+/// tile boundary twice.
+struct TileRun<T> {
+    /// The run's `indptr` rows, one per tile, `indptr_len` values each.
     indptr: Vec<u32>,
-    /// `indptr` of the first row read: `indices[0]` is the tile's entry `first_entry`.
-    first_entry: u32,
     indices: Vec<u32>,
     data: Vec<T>,
+    /// Where each tile's read entries start in `indices` and `data`, and the `indptr`
+    /// of its first row read (its `first_entry`).
+    tiles: Vec<(usize, u32)>,
+}
+
+/// One read tile, a view into its [`TileRun`]: its `indptr` row and the entries of the
+/// rows read.
+struct Tile<'a, T> {
+    indptr: &'a [u32],
+    /// `indptr` of the first row read: `indices[0]` is the tile's entry `first_entry`.
+    first_entry: u32,
+    indices: &'a [u32],
+    data: &'a [T],
 }
 
 impl<S: ?Sized + ReadableStorageTraits + 'static> LayerReader<S> {
@@ -279,14 +298,17 @@ impl<S: ?Sized + ReadableStorageTraits + 'static> LayerReader<S> {
         part_rows: usize,
         buffers: Option<&dyn BlockBuffers>,
     ) -> Result<Vec<JoinedPart<T>>, KytoError> {
+        let runs = self.tile_runs(cell_pick, split, gene_picks);
+        let at = runs_at(gene_picks.len(), &runs);
         // Collect every result in gene block order, then take the first error, so the
         // error reported does not depend on the thread count (R11).
-        let tiles = gene_picks
+        let read = runs
             .par_iter()
-            .map(|gene_pick| self.read_tile::<T>(cell_pick, split, gene_pick.block))
+            .map(|run| self.read_run::<T>(cell_pick, split, &gene_picks[run.clone()]))
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
+        let tiles = run_tiles(&at, &read);
         let rows = cell_pick.locals();
         // An indexed parallel collect keeps the parts in cell order (R11).
         Ok(rows
@@ -298,81 +320,203 @@ impl<S: ?Sized + ReadableStorageTraits + 'static> LayerReader<S> {
             .collect())
     }
 
-    /// Read and check tile `(block, gene_block)` (format.md §4.7), with `block` the
-    /// cell pick's: its `indptr` and its entries, only those of the local rows the pick
-    /// spans if it is `split` from its cell block; `None` if the tile is empty.
-    fn read_tile<T: LayerValue>(
+    /// The runs of `gene_picks` (as ranges of their positions) whose tiles in
+    /// `cell_pick`'s cell block are read together: adjacent gene blocks with non-empty
+    /// tiles, each tile within its size bound (format.md §4.5). A tile over its bound
+    /// or of a `split` pick (whose rows read are not adjacent to the next tile's) is a
+    /// run of its own; an empty tile is in none, so it is not read (format.md §4.7).
+    /// Fixed by the store and the selection, never by the thread count (R11).
+    fn tile_runs(
         &self,
         cell_pick: &BlockPick,
         split: bool,
-        gene_block: u64,
-    ) -> Result<Option<Tile<T>>, KytoError> {
+        gene_picks: &[BlockPick],
+    ) -> Vec<std::ops::Range<usize>> {
+        let grid = &self.grid;
+        let block = cell_pick.block;
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        // Whether the last run may grow by the next adjacent tile.
+        let mut open = false;
+        for (at, gene_pick) in gene_picks.iter().enumerate() {
+            let (start, end) = self.tile_entries(block, gene_pick.block);
+            if start == end {
+                open = false;
+                continue;
+            }
+            let within = end - start <= grid.rows(block) * grid.width(gene_pick.block);
+            let adjacent = at > 0 && gene_picks[at - 1].block + 1 == gene_pick.block;
+            match runs.last_mut() {
+                Some(run) if open && within && adjacent && run.end == at => run.end = at + 1,
+                _ => runs.push(at..at + 1),
+            }
+            open = within && !split;
+        }
+        runs
+    }
+
+    /// Tile `(block, gene_block)`'s entries in `indices` and `data`, from
+    /// `tile_offsets` (checked on open).
+    fn tile_entries(&self, block: u64, gene_block: u64) -> (u64, u64) {
+        let tile = (block * self.grid.n_gene_blocks() + gene_block) as usize;
+        (
+            self.layer.tile_offsets[tile],
+            self.layer.tile_offsets[tile + 1],
+        )
+    }
+
+    /// Read and check the tiles `(block, g)` of a run from
+    /// [`LayerReader::tile_runs`] (format.md §4.7), with `block` the cell pick's: their
+    /// `indptr` rows in one read, then their entries in one read per array (only those
+    /// of the local rows the pick spans if it is `split` from its cell block, which is
+    /// then the run's only tile). The tiles are checked in gene block order, each its
+    /// `indptr` and then its rows, as reading them one by one did.
+    fn read_run<T: LayerValue>(
+        &self,
+        cell_pick: &BlockPick,
+        split: bool,
+        run: &[BlockPick],
+    ) -> Result<TileRun<T>, KytoError> {
         let block = cell_pick.block;
         let grid = &self.grid;
         let layer = &self.layer;
-        let tile = block * grid.n_gene_blocks() + gene_block;
-        let start = layer.tile_offsets[tile as usize];
-        let end = layer.tile_offsets[tile as usize + 1];
-        if start == end {
-            return Ok(None);
-        }
         let rows = grid.rows(block);
-        let width = grid.width(gene_block);
-        // tile_offsets passed check_tile_offsets, so end >= start. Bound the tile before
-        // allocating for it (format.md §4.5: tile nnz <= rows(b) * width(g)).
-        if end - start > rows * width {
-            return Err(KytoError::CorruptLayer {
-                layer: layer.name.clone(),
-                problem: format!(
-                    "tile ({block}, {gene_block}): tile_offsets gives {} entries, more than its {rows} x {width} cells",
-                    end - start
-                ),
-            });
+        // A run of more than one tile has every tile within its bound (tile_runs).
+        if let [gene_pick] = run {
+            let (start, end) = self.tile_entries(block, gene_pick.block);
+            let width = grid.width(gene_pick.block);
+            // tile_offsets passed check_tile_offsets, so end >= start. Bound the tile
+            // before allocating for it (format.md §4.5: tile nnz <= rows(b) * width(g)).
+            if end - start > rows * width {
+                return Err(KytoError::CorruptLayer {
+                    layer: layer.name.clone(),
+                    problem: format!(
+                        "tile ({block}, {}): tile_offsets gives {} entries, more than its {rows} x {width} cells",
+                        gene_pick.block,
+                        end - start
+                    ),
+                });
+            }
         }
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            return Ok(TileRun {
+                indptr: Vec::new(),
+                indices: Vec::new(),
+                data: Vec::new(),
+                tiles: Vec::new(),
+            });
+        };
+        let row_len = grid.indptr_len() as usize;
         let indptr: Vec<u32> = read_subset(
             &layer.indptr,
             &[
                 block..block + 1,
-                gene_block..gene_block + 1,
+                first.block..last.block + 1,
                 0..grid.indptr_len(),
             ],
         )?;
-        let tile_id = (block, gene_block);
-        check_tile_indptr(&layer.name, tile_id, &indptr, rows as usize, end - start)?;
-        // The pick's local rows lie below rows(b) (block_picks' bound), so the checked
-        // indptr gives first_entry <= last_entry <= the tile's nnz.
+        // The rows read: all of them, or a split pick's span (a run of one tile). The
+        // pick's local rows lie below rows(b) (block_picks' bound).
         let (first_row, last_row) = if split {
             cell_pick.span()
         } else {
             (0, rows as u32)
         };
         let (first_row, last_row) = (first_row as usize, last_row as usize);
-        let first_entry = indptr[first_row];
-        let last_entry = indptr[last_row];
-        let (indices, data) = if first_entry == last_entry {
+        let run_start = self.tile_entries(block, first.block).0;
+        // Each tile's first and last entry read, within the layer. A split tile's come
+        // from its indptr, so check it before it sizes a read.
+        let (read_start, read_end) = if split {
+            let (start, end) = self.tile_entries(block, first.block);
+            check_tile_indptr(
+                &layer.name,
+                (block, first.block),
+                &indptr,
+                rows as usize,
+                end - start,
+            )?;
+            (
+                start + u64::from(indptr[first_row]),
+                start + u64::from(indptr[last_row]),
+            )
+        } else {
+            (run_start, self.tile_entries(block, last.block).1)
+        };
+        let (indices, data) = if read_start == read_end {
             (Vec::new(), Vec::new())
         } else {
-            let entry_range = start + u64::from(first_entry)..start + u64::from(last_entry);
-            let entries = std::slice::from_ref(&entry_range);
-            let indices: Vec<u32> = read_subset(&layer.indices, entries)?;
-            let data: Vec<T> = read_subset(&layer.data, entries)?;
+            let indices: Vec<u32> = read_entries(&layer.indices, read_start..read_end)?;
+            let data: Vec<T> = read_entries(&layer.data, read_start..read_end)?;
             (indices, data)
         };
-        check_tile_rows(
-            &layer.name,
-            tile_id,
-            &indptr,
-            first_row..last_row,
-            width,
-            &indices,
-        )?;
-        Ok(Some(Tile {
+        let mut tiles = Vec::with_capacity(run.len());
+        for (place, gene_pick) in run.iter().enumerate() {
+            let (start, end) = self.tile_entries(block, gene_pick.block);
+            let tile_id = (block, gene_pick.block);
+            let tile_indptr = &indptr[place * row_len..(place + 1) * row_len];
+            check_tile_indptr(
+                &layer.name,
+                tile_id,
+                tile_indptr,
+                rows as usize,
+                end - start,
+            )?;
+            // The checked indptr gives first_entry <= last_entry <= the tile's nnz, and
+            // the entries read hold the tile's from first_entry to last_entry.
+            let first_entry = tile_indptr[first_row];
+            let at = (start + u64::from(first_entry) - read_start) as usize;
+            let len = (tile_indptr[last_row] - first_entry) as usize;
+            check_tile_rows(
+                &layer.name,
+                tile_id,
+                tile_indptr,
+                first_row..last_row,
+                grid.width(gene_pick.block),
+                &indices[at..at + len],
+            )?;
+            tiles.push((at, first_entry));
+        }
+        Ok(TileRun {
             indptr,
-            first_entry,
             indices,
             data,
-        }))
+            tiles,
+        })
     }
+}
+
+/// The run of each of `n_picks` gene picks and its place in the run, from
+/// [`LayerReader::tile_runs`]'s `runs` (`None` for an empty tile).
+fn runs_at(n_picks: usize, runs: &[std::ops::Range<usize>]) -> Vec<Option<(usize, usize)>> {
+    let mut at = vec![None; n_picks];
+    for (run_index, run) in runs.iter().enumerate() {
+        for (place, pick) in run.clone().enumerate() {
+            at[pick] = Some((run_index, place));
+        }
+    }
+    at
+}
+
+/// The read tile of each gene pick (`None` for an empty tile), as views into the
+/// `runs` read, placed by `at` ([`runs_at`]).
+fn run_tiles<'a, T>(
+    at: &[Option<(usize, usize)>],
+    runs: &'a [TileRun<T>],
+) -> Vec<Option<Tile<'a, T>>> {
+    at.iter()
+        .map(|place| {
+            let (run_index, place) = (*place)?;
+            let run = &runs[run_index];
+            let row_len = run.indptr.len() / run.tiles.len();
+            let (entry_at, first_entry) = run.tiles[place];
+            let indptr = &run.indptr[place * row_len..(place + 1) * row_len];
+            Some(Tile {
+                indptr,
+                first_entry,
+                indices: &run.indices[entry_at..],
+                data: &run.data[entry_at..],
+            })
+        })
+        .collect()
 }
 
 /// A joined block's `indptr`, `indices` and `data`.
@@ -428,7 +572,20 @@ fn join_rows<T: LayerValue>(
             // Rows of this pick lie in the span read: indptr[row] >= first_entry.
             let from = (tile.indptr[row] - tile.first_entry) as usize;
             let to = (tile.indptr[row + 1] - tile.first_entry) as usize;
-            for (&local, &value) in tile.indices[from..to].iter().zip(&tile.data[from..to]) {
+            let (row_indices, row_data) = (&tile.indices[from..to], &tile.data[from..to]);
+            if let Some((low, high, shift)) = gene_pick.range_shift(row_indices) {
+                // A range of local positions (a whole gene block, say): its entries are
+                // one run of the row, each mapped to `local + shift` (task 12.10), the
+                // positions `position` gives, without a lookup per entry.
+                let at = indices.len();
+                indices.extend_from_slice(&row_indices[low..high]);
+                for index in &mut indices.as_mut_slice()[at..] {
+                    *index = index.wrapping_add(shift);
+                }
+                data.extend_from_slice(&row_data[low..high]);
+                continue;
+            }
+            for (&local, &value) in row_indices.iter().zip(row_data) {
                 if let Some(position) = gene_pick.position(local) {
                     // position < selection length <= n_genes <= 2^32 - 1.
                     indices.push(position as u32);
@@ -439,6 +596,56 @@ fn join_rows<T: LayerValue>(
         indptr.push(indices.len() as u64);
     }
     (indptr, indices, data)
+}
+
+/// Entries `range` of the 1-D `array` (`indices` or `data`), read shard by shard in
+/// parallel into one vector (task 12.10): a shard's edges are inner chunk edges, so
+/// no chunk is decoded twice, and each read's decoded bytes are copied into the vector
+/// and dropped at once, so a long range never holds its bytes twice.
+fn read_entries<S, T>(array: &Array<S>, range: std::ops::Range<u64>) -> Result<Vec<T>, KytoError>
+where
+    S: ?Sized + ReadableStorageTraits + 'static,
+    T: zarrs::array::ElementOwned + bytemuck::Pod + Send,
+{
+    let shard = array
+        .chunk_shape(&[0])
+        .ok()
+        .and_then(|shape| shape.first().map(|size| size.get()))
+        .unwrap_or(u64::MAX);
+    let mut pieces = Vec::new();
+    let mut start = range.start;
+    while start < range.end {
+        let end = (start / shard)
+            .saturating_add(1)
+            .saturating_mul(shard)
+            .min(range.end);
+        pieces.push(start..end);
+        start = end;
+    }
+    if pieces.len() <= 1 {
+        return read_subset(array, std::slice::from_ref(&range));
+    }
+    let mut out = vec![T::zeroed(); (range.end - range.start) as usize];
+    let mut slices = Vec::with_capacity(pieces.len());
+    let mut rest = out.as_mut_slice();
+    for piece in &pieces {
+        let (head, tail) = rest.split_at_mut((piece.end - piece.start) as usize);
+        slices.push(head);
+        rest = tail;
+    }
+    // Collect every result in piece order, then take the first error (R11).
+    pieces
+        .par_iter()
+        .zip(slices)
+        .map(|(piece, slice)| {
+            let values: Vec<T> = read_subset(array, std::slice::from_ref(piece))?;
+            slice.copy_from_slice(&values);
+            Ok(())
+        })
+        .collect::<Vec<Result<(), KytoError>>>()
+        .into_iter()
+        .collect::<Result<(), KytoError>>()?;
+    Ok(out)
 }
 
 fn read_subset<S, T>(array: &Array<S>, ranges: &[std::ops::Range<u64>]) -> Result<Vec<T>, KytoError>

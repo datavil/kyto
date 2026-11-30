@@ -80,14 +80,8 @@ Done (4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7): see [Implementation Plan - Done.md](Im
 
 Goal: any plan runs within a memory limit, uses every core, and gives the same answer on 1 or 64 threads.
 
-Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14, 5.15, 5.16, 5.17, 5.18, 5.19, 5.20, 5.21): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#5-streaming-cpu-executor-kyto-exec).
+Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14, 5.15, 5.16, 5.17, 5.18, 5.19, 5.20, 5.21, 5.22, 5.23): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#5-streaming-cpu-executor-kyto-exec).
 
-- [ ] **5.22 Preprocessing on 1 thread at scanpy's time.** In 10.8's workflow at 50k cells, kyto's QC + filters take 0.89 s against scanpy's 0.41 s (2.1x), and its HVG step takes 1.68 s against 0.53 s (3.2x; 1.29x at 4 threads). kyto decodes the store on every pass; scanpy holds the matrix after a 0.11 s read. Profile the passes on 1 thread (decode, QC, the HVG statistics pass) and cut the largest cost. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.10 (Nov 28, 2026).
-  - Depends: 5.18
-  - Done when: `kyto_steps.py --threads 1,4` on the 50k data gives a `hvg` prefix (QC through HVG, cumulative) of at most 1.5 s on 1 thread (1.2x scanpy's warm read through HVG, 1.26 s) and an HVG step of at most 1.2x scanpy's at 4 threads; outputs bit-identical across thread counts (R11); `performance.md` updated.
-- [ ] **5.23 PCA in the workflow on 1 thread.** In 10.8's workflow, the PCA step takes 2.95 s on 1 thread against scanpy's 1.92 s (1.54x), while PCA alone is at par (0.95x, 5.15). Find what the workflow step adds (the stream pass that holds the HVG-filtered input, the held copy) and cut it. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.10 (Nov 28, 2026).
-  - Depends: 5.18
-  - Done when: `kyto_steps.py --threads 1` gives a PCA step (the `pca` prefix minus the `hvg` prefix) of at most 2.3 s (1.2x scanpy's warm 1.92 s); the embedding bit-identical to before; `performance.md` updated.
 - [ ] **5.24 The workflow's write on 1 thread.** In 10.8's workflow, kyto's `sink_zarr` adds 0.70 s on 1 thread to the run, against scanpy's 0.13 s `.h5ad` write (5.4x); on 4 and 10 threads the difference is inside the run-to-run spread. That is not equal work: kyto compresses the `counts` and `log1p` layers and also writes its tables, embeddings and graphs. First time scanpy writing an AnnData with the same content (both layers, `obsm`, `obsp`, the same compression); then cut kyto's write. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.8 (Nov 28, 2026).
   - Depends: 5.20
   - Done when: `benchmarks/scanpy_workflow` times scanpy's equal-content write, and kyto's `write` step (`kyto_steps.py --with-write`, or a direct timing of the sink if the difference stays noisy) is at most 1.2x that on 1 thread and no slower on 4; stores byte-identical across thread counts (except `provenance.json`); `performance.md` updated.
@@ -181,7 +175,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.9, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.9, 12.10, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -198,11 +192,6 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
   - Hotspots (12.1 profile, Nov 28): the export uses 0.15 CPU s of its about 0.6 s: `pwrite` 21.6%, re-reading the written store (`LayerReader::read_parts_of` 13.0%, zstd 8.9%), `close` 11.9%; it waits on serial, uncompressed writes more than it computes.
   - Depends: 12.1 (first pass)
   - Done when: as 12.4.
-- [ ] **12.10 Preprocessing on one thread.** On one thread QC + filters take 0.88 / 0.41 s (2.2x), HVG 1.67 / 0.53 s (3.1x) and PCA 2.91 / 1.91 s (1.5x); from 4 threads up all three are faster than scanpy. Carries 5.22 and 5.23.
-  - Hotspots (12.1 profile, Nov 28, 1 thread): tile decode (`ZSTD_decompressSequences`) 21.1%, `PcaAccumulator::fold_rows` closures 25.1% (f64 accumulation), `GeneSelection::apply` 6.8%, `Kernels::log1p` 6.4%, `cell_block::check_parts` 5.6%.
-  - Carried over from 12.9 (Nov 29, 2026, its option F; the user: "Land, 1 thread to 12.10"): 12.9 missed its 1-thread target (0.103 s against 0.090 s; scanpy 0.079 s) because on one thread the t-test's time is set by reading its layer: per call at 50k, zstd 75 ms, one file open per tile read (`__open`) 20 ms, the tile join (`memmove`) 15 ms, `check_tile_rows` 7 ms, `BlockPick::position` 5 ms; `scan`'s `read_symbols` adds 6 ms. Shared store code, so left here.
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4, without losing the 4 and 10 thread times.
 - [ ] **12.13 PCA's held input resident on Metal (possible later task, not scheduled).** 12.7's option C (`performance.md`, "The Metal paths (task 12.7)"): upload PCA's held CSR and its CSC once per run instead of per fold and pass, one launch per leaf, sums kept on the device, tiled kernels. Today each fold builds a host CSC copy and uploads it (at 50k: 65 ms build, 32 ms upload, 34 ms kernel, against about 16 ms for the CPU's whole product). Expected: a clear win on one thread only (2.9 s to perhaps 1.2 s), about even on 10; since `auto` cannot depend on the thread count (R11), it would serve only `device="metal"`. Costs a device copy of the held input on unified memory, about +200 to 400 MB peak RSS at 50k and +1 to 1.5 GB at 200k, against the memory goal. (added Nov 30, 2026, from 12.7; the maestro: "C stays out; note it in the plan as a possible later task")
   - Depends: 12.7, 12.10 (the store read and CPU preprocessing it shares)
   - Done when: as 12.4, with `auto` re-measured against the CPU at 50k (1, 4, 10 threads) and 200k (10 threads), and the PCA parity tolerances unchanged.

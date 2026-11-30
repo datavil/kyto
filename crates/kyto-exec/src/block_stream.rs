@@ -50,6 +50,7 @@ use polars::prelude::DataFrame;
 
 use crate::cell_block_pool::CellBlockPool;
 use crate::gene_steps::Genes;
+use crate::held_store::HeldStore;
 use crate::operator::Operator;
 use crate::pipeline_block::PipelineBlock;
 use crate::run_control::RunControl;
@@ -97,6 +98,9 @@ pub(crate) struct StreamSource<S: ?Sized> {
     pub(crate) store: String,
     /// The run's cancel flag and progress counters.
     pub(crate) control: RunControl,
+    /// The scanned layers' blocks held in memory (task 12.10): when present, the
+    /// stream copies its blocks from them instead of reading the store.
+    pub(crate) held: Option<Arc<HeldStore>>,
 }
 
 impl<S: ?Sized> StreamSource<S> {
@@ -297,7 +301,16 @@ pub(crate) struct Windows<'a, S: ?Sized> {
     streams: Vec<CellBlocks<'a, S>>,
     /// The next block of rows without layers: (cell block, its first row).
     next_cell_block: (u64, u64),
+    /// The next block of the held store, when the stream copies from it (task 12.10).
+    next_held: usize,
     done: bool,
+}
+
+/// A block a window computes: read from the store, or still to be copied from the held
+/// store (in the window's parallel map, as reads decode in parallel).
+enum Input<'a> {
+    Read(PipelineBlock),
+    Held(&'a PipelineBlock),
 }
 
 impl<'a, S: ?Sized + ReadableStorageTraits + 'static> Windows<'a, S> {
@@ -309,8 +322,13 @@ impl<'a, S: ?Sized + ReadableStorageTraits + 'static> Windows<'a, S> {
         source: &'a StreamSource<S>,
         pool: &'a CellBlockPool,
     ) -> Result<Self, KytoError> {
-        let streams = source
-            .readers
+        // A held store is read already: no reader opens a stream.
+        let readers: &[LayerReader<S>] = if source.held.is_some() {
+            &[]
+        } else {
+            &source.readers
+        };
+        let streams = readers
             .iter()
             .map(|reader| {
                 reader
@@ -331,6 +349,7 @@ impl<'a, S: ?Sized + ReadableStorageTraits + 'static> Windows<'a, S> {
             pool,
             streams,
             next_cell_block: (0, 0),
+            next_held: 0,
             done: false,
         })
     }
@@ -373,23 +392,52 @@ impl<'a, S: ?Sized + ReadableStorageTraits + 'static> Windows<'a, S> {
         // Rayon over blocks; an indexed collect keeps cell order (R11).
         let mut outputs: Vec<Item> = inputs
             .into_par_iter()
-            .map(|block| {
+            .map(|input| {
                 source.control.check()?;
-                // Progress counts the rows read, whatever filters keep.
-                let rows = block.cells.len() as u64;
                 // Each layer goes back to the pool as soon as no later operator reads it
                 // and the output does not (task 5.16), not at the stream's end.
                 let (first, after) = source
                     .kept
                     .split_first()
                     .unwrap_or((&source.output_layers, &[]));
+                let block = match input {
+                    Input::Read(block) => block,
+                    // Only the layers the first operator keeps are copied.
+                    Input::Held(held) => HeldStore::copy(held, first, pool),
+                };
+                // Progress counts the rows read, whatever filters keep.
+                let rows = block.cells.len() as u64;
                 let mut block = drop_unkept(block, first, pool);
-                for (operator, kept) in source.operators.iter().zip(after) {
+                let mut position = 0;
+                while let (Some(operator), Some(kept)) =
+                    (source.operators.get(position), after.get(position))
+                {
+                    // Per-cell maps right before a gene selection map only the genes it
+                    // keeps, with the same bits (task 12.10).
+                    if let (Operator::Maps(maps), Some(Operator::Genes(selection)), Some(kept)) = (
+                        operator,
+                        source.operators.get(position + 1),
+                        after.get(position + 1),
+                    ) && let Some(divisors) = maps.divisors_before_selection(&block)
+                    {
+                        let selected = maps.apply_then_select(
+                            block,
+                            selection,
+                            &divisors,
+                            pool,
+                            &source.store,
+                            kept,
+                        )?;
+                        block = drop_unkept(selected, kept, pool);
+                        position += 2;
+                        continue;
+                    }
                     block = drop_unkept(
                         operator.apply(block, pool, &source.store, kept)?,
                         kept,
                         pool,
                     );
+                    position += 1;
                 }
                 source.control.add_done(rows);
                 Ok(block)
@@ -412,9 +460,21 @@ impl<'a, S: ?Sized + ReadableStorageTraits + 'static> Windows<'a, S> {
             .find_map(|operator| operator.check_end().err())
     }
 
+    /// The next cell block of every scanned layer, joined, or the held store's next
+    /// block (task 12.10); without layers, the next cell block's rows alone.
+    fn read_next(&mut self) -> Option<Result<Input<'a>, KytoError>> {
+        let source: &'a StreamSource<S> = self.source;
+        if let Some(held) = &source.held {
+            let block = held.get(self.next_held)?;
+            self.next_held += 1;
+            return Some(Ok(Input::Held(block)));
+        }
+        self.read_store().map(|item| item.map(Input::Read))
+    }
+
     /// The next cell block of every scanned layer, joined; without layers, the next
     /// cell block's rows alone.
-    fn read_next(&mut self) -> Option<Item> {
+    fn read_store(&mut self) -> Option<Item> {
         let streams = &mut self.streams;
         let next_cell_block = &mut self.next_cell_block;
         if streams.is_empty() {

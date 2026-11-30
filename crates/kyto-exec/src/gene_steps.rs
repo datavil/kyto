@@ -476,7 +476,7 @@ pub(crate) struct GeneSelection {
 impl GeneSelection {
     /// Keep the old genes `selected`, gene `selected[j]` becoming gene `j`; `old_count`
     /// genes before. `selected` has no repeats (the plan refuses repeated IDs).
-    fn new(selected: &[u32], old_count: usize) -> Self {
+    pub(crate) fn new(selected: &[u32], old_count: usize) -> Self {
         let mut new_of_old = vec![u32::MAX; old_count];
         for (new, old) in selected.iter().enumerate() {
             new_of_old[*old as usize] = new as u32;

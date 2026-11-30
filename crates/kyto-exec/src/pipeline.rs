@@ -67,6 +67,7 @@ use crate::elementwise::ElementwiseMaps;
 use crate::expression::Prepared;
 use crate::gene_steps::{GeneStepKind, Genes, collect_inputs, pass_layers};
 use crate::held_input::HeldInput;
+use crate::held_store::HeldStore;
 use crate::hvg;
 use crate::leiden::{self, ClusterStatistics};
 use crate::metacells::{self, MetacellStatistics};
@@ -249,6 +250,9 @@ pub struct Pipeline {
     /// The optimized nodes that hold their input in memory for their statistics
     /// passes (task 5.12, [`kyto_plan::Execution::holds_input`]).
     pub(crate) held: BTreeSet<usize>,
+    /// Whether the scan holds the store's layers in memory, read once for every pass
+    /// (task 12.10: a scan's [`kyto_plan::Execution::holds_input`]).
+    pub(crate) holds_store: bool,
 }
 
 impl Pipeline {
@@ -286,6 +290,7 @@ impl Pipeline {
         let mut next = Some(output_entry.node());
         let mut scan = None;
         let mut block_cells = None;
+        let mut holds_store = false;
         let mut sink = None;
         while let Some(index) = next {
             let node = &nodes[index];
@@ -304,6 +309,7 @@ impl Pipeline {
                         });
                     }
                     scan = Some((Arc::clone(plan), layer_names(reads).collect()));
+                    holds_store = executions[index].holds_input();
                     if let Blocks::Cells(cells) = executions[index].blocks() {
                         block_cells = NonZeroU64::new(cells);
                     }
@@ -396,6 +402,7 @@ impl Pipeline {
                 .filter(|(_, execution)| execution.holds_input())
                 .map(|(index, _)| index)
                 .collect(),
+            holds_store,
         })
     }
 
@@ -482,6 +489,14 @@ impl Pipeline {
                 .saturating_add(u64::from(self.held.contains(&cross_cell.node))),
             Stage::Genes { passes: more, .. } => passes.saturating_add(u64::from(*more)),
         });
+        // The held store (task 12.10) is read in a pass of its own, when this output
+        // passes over the store's layers more than once (the plan's count covers all
+        // of its outputs): its statistics passes and, if it reads layers, its stream.
+        let store_passes = passes
+            .saturating_sub(1)
+            .saturating_add(u64::from(!self.output_layers.is_empty()));
+        let holds_store = self.holds_store && !self.layers.is_empty() && store_passes >= 2;
+        let passes = passes.saturating_add(u64::from(holds_store));
         control.set_total(self.grid.n_cells().saturating_mul(passes));
         control.check()?;
         let thread_pool = rayon::ThreadPoolBuilder::new()
@@ -495,11 +510,18 @@ impl Pipeline {
         let thread_pool = Arc::new(thread_pool);
         let source = |readers: Arc<Vec<LayerReader<S>>>,
                       operators: &[Operator],
-                      output_layers: BTreeSet<String>| {
+                      output_layers: BTreeSet<String>,
+                      held_store: &Option<Arc<HeldStore>>| {
             let layers = if readers.is_empty() {
                 Vec::new()
             } else {
                 self.layers.clone()
+            };
+            // A stream without layers needs no held blocks.
+            let held = if readers.is_empty() {
+                None
+            } else {
+                held_store.clone()
             };
             StreamSource {
                 readers,
@@ -513,7 +535,19 @@ impl Pipeline {
                 read_cells: self.read_cells,
                 store: self.store.clone(),
                 control: control.clone(),
+                held,
             }
+        };
+        // The store's layers read once and held for every pass (task 12.10), if the
+        // physical plan holds them; dropped with the output's stream.
+        let held_store = if holds_store {
+            let every_layer = self.layers.iter().cloned().collect();
+            Some(Arc::new(HeldStore::read(
+                &source(Arc::clone(&readers), &[], every_layer, &None),
+                &thread_pool,
+            )?))
+        } else {
+            None
         };
 
         // The stages below each cross-cell node or gene step run as operators in its
@@ -542,7 +576,10 @@ impl Pipeline {
                     .collect();
                 (Arc::new(Vec::new()), kept)
             };
-            collect_cells(&source(readers, &operators, BTreeSet::new()), &thread_pool)
+            collect_cells(
+                &source(readers, &operators, BTreeSet::new(), &held_store),
+                &thread_pool,
+            )
         };
         let mut timings = BTreeMap::new();
         for (position, stage) in self.stages.iter().enumerate() {
@@ -592,6 +629,7 @@ impl Pipeline {
                                 Arc::clone(&readers),
                                 &operators,
                                 pass_layers(&profiles, &qc_layers),
+                                &held_store,
                             ),
                             &thread_pool,
                             &wanted,
@@ -808,7 +846,7 @@ impl Pipeline {
             // plan holds it; dropped when the passes end.
             let held = if self.held.contains(&cross_cell.node) {
                 Some(HeldInput::read(
-                    &source(Arc::clone(&readers), &operators, input.clone()),
+                    &source(Arc::clone(&readers), &operators, input.clone(), &held_store),
                     &thread_pool,
                     cross_cell.input_layer(),
                 )?)
@@ -832,7 +870,7 @@ impl Pipeline {
                         reduced
                     }
                     None => reduce_pass(
-                        &source(Arc::clone(&readers), &operators, input.clone()),
+                        &source(Arc::clone(&readers), &operators, input.clone(), &held_store),
                         &thread_pool,
                         cross_cell.input_layer(),
                         &accumulator,
@@ -887,7 +925,7 @@ impl Pipeline {
             Arc::new(Vec::new())
         };
         let mut stream = BlockStream::start(
-            source(readers, &operators, self.output_layers.clone()),
+            source(readers, &operators, self.output_layers.clone(), &held_store),
             thread_pool,
             statistics,
             tables.into_genes(),

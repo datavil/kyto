@@ -3007,7 +3007,9 @@ impl Atlas {
     /// or smaller on more than 2 ``threads``), ``in memory`` or ``no data``, then
     /// ``input held`` for a step that holds its input in
     /// memory (task 5.12: it reads the store once, and its ``passes`` run over the held
-    /// blocks). A plan that asks for a device other than the CPU shows one more line
+    /// blocks); on the ``SCAN`` line, the store's layers are read once and held for
+    /// every pass of the plan (task 12.10: when it passes over the store more than once
+    /// and they take at most 4 GiB, or fit ``memory_limit``). A plan that asks for a device other than the CPU shows one more line
     /// before the outputs: ``device auto (found: cpu, metal)``, the device asked for and
     /// the devices found on this machine. ``estimate()`` gives the cost of the whole
     /// plan. Nothing is read.

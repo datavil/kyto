@@ -57,20 +57,23 @@ def test_estimates_read_nothing(store: Path) -> None:
         atlas.with_default_layer("counts").filter(cell_profile("AAAC-1") > 0),
     ]
     shutil.rmtree(store)  # estimate() reads nothing
-    # The `cell_profile` filter makes a statistics pass and keeps 8 bytes per gene.
+    # The `cell_profile` filter makes a statistics pass and keeps 8 bytes per gene; its
+    # two passes read the store once, holding it (task 12.10): the 3 entries and their
+    # indices, 8 bytes a cell of `indptr` and of position, 1 block.
+    held = 3 * 8 + 2 * 8 + 512 + 2 * 8
     expected = [
-        (1, _PEAK),
-        (1, _PEAK),
-        (1, _PEAK + _GENE_TABLE),
-        (2, _PEAK + _GENE_TABLE + _CELL_TABLE + 3 * 8),
+        (0, _PEAK),
+        (0, _PEAK),
+        (0, _PEAK + _GENE_TABLE),
+        (held, _PEAK + _GENE_TABLE + _CELL_TABLE + 3 * 8 + held),
     ]
-    for plan, (passes, peak) in zip(plans, expected, strict=True):
+    for plan, (held_memory, peak) in zip(plans, expected, strict=True):
         assert plan.estimate() == {
-            "passes": passes,
-            "bytes_read": passes * _PASS_BYTES,
+            "passes": 1,
+            "bytes_read": _PASS_BYTES,
             "peak_memory": peak,
-            "held_memory": 0,
-            "passes_saved": 0,
+            "held_memory": held_memory,
+            "passes_saved": 1 if held_memory else 0,
             "device": "cpu",
         }
 
@@ -109,13 +112,18 @@ def test_pca_holds_its_input(store: Path) -> None:
     )
     assert pca_line.endswith("input held]"), pca_line
     nodes = plan.explain(format="json")["optimized"]["nodes"]
-    assert [node["holds_input"] for node in nodes] == [True, False, False]
+    # The scan holds the store too (task 12.10): the plan passes over it twice.
+    assert [node["holds_input"] for node in nodes] == [True, False, True]
     estimate = plan.estimate()
-    # The 3 `float32` entries and `u32` indices, 2 cells (16 bytes each), 1 block.
-    assert estimate["held_memory"] == 3 * 8 + 2 * 16 + 512
-    # 11 statistics passes, read once; one final pass for the layers.
-    assert estimate["passes_saved"] == 10
-    assert estimate["passes"] == 2
+    # PCA's: the 3 `float32` entries and `u32` indices, 2 cells (16 bytes each), 1
+    # block; the store's: the same entries, 8 bytes a cell twice, 1 block.
+    assert estimate["held_memory"] == (3 * 8 + 2 * 16 + 512) + (
+        3 * 8 + 2 * 8 + 512 + 2 * 8
+    )
+    # 11 statistics passes, read once, and one final pass for the layers: the held
+    # store reads the store once for both.
+    assert estimate["passes_saved"] == 11
+    assert estimate["passes"] == 1
     assert atlas.estimate()["held_memory"] == 0
 
 

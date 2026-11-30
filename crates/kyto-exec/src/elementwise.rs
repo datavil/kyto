@@ -14,6 +14,9 @@
 //! ([`Kernels::divide_rows`]); `log1p` is kyto's [`crate::log1p`] ([`Kernels::log1p`],
 //! correctly rounded where numpy's `float32` `log1p` may be 1 ulp off, deviations.md);
 //! both keep zeros at zero, so a block keeps its structure.
+//! Right before a gene selection (task 12.10, [`ElementwiseMaps::apply_then_select`]),
+//! the maps run on the genes the selection keeps only, `normalize_total` dividing by
+//! the totals of the whole rows: the same bits as mapping every gene and then selecting.
 //! A median `normalize_total` runs here once its statistics pass found the median
 //! ([`ElementwiseMaps::with_median`], task 5.4).
 //! **On a GPU** (task 9.2, [`ElementwiseMaps::on_gpu`]): the same steps through the
@@ -32,6 +35,7 @@ use kyto_plan::{ElementwiseOp, MapElementwise};
 use kyto_store::{CellBlock, CellData, CellValues, ValueDtype};
 
 use crate::cell_block_pool::CellBlockPool;
+use crate::gene_steps::GeneSelection;
 use crate::kernels::{KernelValue, Kernels};
 use crate::pipeline_block::PipelineBlock;
 
@@ -97,10 +101,95 @@ impl ElementwiseMaps {
     /// trimmed wrongly; never for a plan built by kyto).
     pub(crate) fn apply(
         &self,
+        block: PipelineBlock,
+        pool: &CellBlockPool,
+        store: &str,
+        kept: &BTreeSet<String>,
+    ) -> Result<PipelineBlock, KytoError> {
+        self.apply_with(block, pool, store, kept, &[])
+    }
+
+    /// The divisors of the maps' `normalize_total`s on `block`'s whole rows, by map
+    /// position, when the maps may run on the genes of a gene selection that follows
+    /// them (task 12.10, [`ElementwiseMaps::apply_then_select`]): with the CPU kernels,
+    /// every `normalize_total` reading a layer the block brings (not one an earlier map
+    /// of the pass writes). `None` when they may not, or when an input layer is
+    /// missing (the maps then report it as they would).
+    pub(crate) fn divisors_before_selection(
+        &self,
+        block: &PipelineBlock,
+    ) -> Option<Vec<(usize, Vec<f32>)>> {
+        if self.gpu.is_some() {
+            return None;
+        }
+        let mut divisors = Vec::new();
+        for (position, map) in self.maps.iter().enumerate() {
+            let ElementwiseOp::NormalizeTotal { target_sum } = self.resolved(map) else {
+                continue;
+            };
+            let written_before = self.maps[..position]
+                .iter()
+                .any(|earlier| earlier.output_layer() == map.layer());
+            if written_before {
+                return None;
+            }
+            let input = block.layers.get(map.layer())?;
+            divisors.push((position, row_divisors(input, target_sum)));
+        }
+        Some(divisors)
+    }
+
+    /// The maps, then `selection`, on `block` (task 12.10), given
+    /// [`ElementwiseMaps::divisors_before_selection`]: the block's layers are cut to
+    /// the selected genes first, then the maps run on the kept genes only, each
+    /// `normalize_total` dividing by the divisors of its input's whole rows and each
+    /// kept value going through the same division and `log1p`. So the bits are those
+    /// of the maps and then the selection, without mapping the genes the selection
+    /// drops. `kept` are the layers the block keeps after both (a selection reads none).
+    ///
+    /// # Errors
+    /// As [`ElementwiseMaps::apply`] and [`GeneSelection::apply`].
+    pub(crate) fn apply_then_select(
+        &self,
+        mut block: PipelineBlock,
+        selection: &GeneSelection,
+        divisors: &[(usize, Vec<f32>)],
+        pool: &CellBlockPool,
+        store: &str,
+        kept: &BTreeSet<String>,
+    ) -> Result<PipelineBlock, KytoError> {
+        // The layers the maps and the selection carry: those the block keeps after
+        // them or a map reads. The maps would drop the rest before the selection.
+        let dead = block.layers.extract_if(.., |layer, _| {
+            !kept.contains(layer) && !self.maps.iter().any(|map| map.layer() == layer)
+        });
+        for (_, dropped) in dead {
+            pool.recycle(dropped);
+        }
+        let block = selection.apply(block, pool)?;
+        self.apply_with(block, pool, store, kept, divisors)
+    }
+
+    /// `map`'s operation, a median `normalize_total` given its target.
+    fn resolved(&self, map: &MapElementwise) -> ElementwiseOp {
+        match map.op() {
+            ElementwiseOp::NormalizeTotal { target_sum: None } => ElementwiseOp::NormalizeTotal {
+                target_sum: self.median,
+            },
+            op => op,
+        }
+    }
+
+    /// [`ElementwiseMaps::apply`], the maps at the positions in `divisors` dividing
+    /// each row by the divisor given (found before a gene selection) instead of their
+    /// input's own totals.
+    fn apply_with(
+        &self,
         mut block: PipelineBlock,
         pool: &CellBlockPool,
         store: &str,
         kept: &BTreeSet<String>,
+        divisors: &[(usize, Vec<f32>)],
     ) -> Result<PipelineBlock, KytoError> {
         for (position, map) in self.maps.iter().enumerate() {
             let input = block
@@ -112,15 +201,12 @@ impl ElementwiseMaps {
                     store: store.to_owned(),
                     suggestions: Box::default(),
                 })?;
-            let op = match map.op() {
-                ElementwiseOp::NormalizeTotal { target_sum: None } => {
-                    ElementwiseOp::NormalizeTotal {
-                        target_sum: self.median,
-                    }
-                }
-                op => op,
-            };
-            let output = map_block(op, input, pool, self.gpu.as_ref())?;
+            let op = self.resolved(map);
+            let given = divisors
+                .iter()
+                .find(|(at, _)| *at == position)
+                .map(|(_, divisors)| divisors.as_slice());
+            let output = map_block(op, input, pool, self.gpu.as_ref(), given)?;
             if let Some(replaced) = block.layers.insert(map.output_layer().to_owned(), output) {
                 pool.recycle(replaced);
             }
@@ -151,6 +237,7 @@ fn map_block(
     input: &CellBlock,
     pool: &CellBlockPool,
     gpu: Option<&DeviceKernels>,
+    divisors: Option<&[f32]>,
 ) -> Result<CellBlock, KytoError> {
     let mut parts = pool.take(ValueDtype::F32);
     parts.indptr.extend_from_slice(input.indptr());
@@ -170,20 +257,50 @@ fn map_block(
             (Some(gpu), CellValues::U32(values)) => {
                 map_values_gpu(gpu, op, input.indptr(), RowValues::U32(values), out)?;
             }
-            (None, CellValues::F32(values)) => map_values(op, input.indptr(), values, out),
-            (None, CellValues::U32(values)) => map_values(op, input.indptr(), values, out),
+            (None, CellValues::F32(values)) => {
+                map_values(op, input.indptr(), values, out, divisors);
+            }
+            (None, CellValues::U32(values)) => {
+                map_values(op, input.indptr(), values, out, divisors);
+            }
         }
     }
-    CellBlock::from_parts(parts, input.n_genes())
+    // The structure is a copy of the input's, checked by comparing (task 12.10).
+    CellBlock::from_parts_like(parts, input)
+}
+
+/// What `normalize_total` with `target_sum` divides each row of `input` by
+/// ([`cell_totals`], [`normalize_divisor`]).
+fn row_divisors(input: &CellBlock, target_sum: Option<f64>) -> Vec<f32> {
+    let kernels = Kernels::detected();
+    let mut totals = Vec::new();
+    match input.data() {
+        CellValues::F32(values) => cell_totals(kernels, input.indptr(), values, &mut totals),
+        CellValues::U32(values) => cell_totals(kernels, input.indptr(), values, &mut totals),
+    }
+    totals
+        .into_iter()
+        .map(|total| normalize_divisor(total, target_sum))
+        .collect()
 }
 
 /// Zeros to grow an output buffer by.
 static ZEROS: [f32; 1024] = [0.0; 1024];
 
 /// `op` of each value of the rows `indptr` cuts from `values`, written to `out`.
-fn map_values<T: KernelValue>(op: ElementwiseOp, indptr: &[u64], values: &[T], out: &mut [f32]) {
+fn map_values<T: KernelValue>(
+    op: ElementwiseOp,
+    indptr: &[u64],
+    values: &[T],
+    out: &mut [f32],
+    divisors: Option<&[f32]>,
+) {
     let kernels = Kernels::detected();
     match op {
+        ElementwiseOp::NormalizeTotal { .. } if divisors.is_some() => {
+            let divisors = divisors.unwrap_or_default();
+            kernels.divide_rows(indptr, values, divisors, out);
+        }
         ElementwiseOp::NormalizeTotal { target_sum } => {
             let mut totals = Vec::new();
             cell_totals(kernels, indptr, values, &mut totals);
@@ -338,6 +455,57 @@ mod tests {
     }
 
     #[test]
+    fn maps_before_a_gene_selection_give_the_bits_of_maps_then_selection() {
+        // Task 12.10: totals from the whole rows, then only the kept genes mapped.
+        let counts = CellBlock::from_u32(
+            vec![0, 3, 3, 6],
+            vec![0, 2, 4, 1, 2, 3],
+            vec![1, 3, 7, 2, 5, 11],
+            5,
+        )
+        .unwrap();
+        let block = || PipelineBlock {
+            cell_block: 0,
+            cells: vec![0, 1, 2],
+            layers: [("counts".to_owned(), counts.clone())].into(),
+            columns: polars::prelude::DataFrame::empty_with_height(3),
+        };
+        let every = BTreeSet::from(["counts", "norm", "log1p"].map(str::to_owned));
+        let only_log1p = BTreeSet::from(["log1p".to_owned()]);
+        // Genes 2 and 4 kept in order, and 4, 1, 2 reordered.
+        for (selected, kept) in [
+            (vec![2_u32, 4], &every),
+            (vec![2, 4], &only_log1p),
+            (vec![4, 1, 2], &every),
+        ] {
+            let selection = GeneSelection::new(&selected, 5);
+            let maps = ElementwiseMaps::new(normalize_then_log1p(), Some(kept));
+            let pool = CellBlockPool::new(8);
+            let expected = maps.apply(block(), &pool, "store", kept).unwrap();
+            let expected = selection.apply(expected, &pool).unwrap();
+            let divisors = maps.divisors_before_selection(&block()).unwrap();
+            let got = maps
+                .apply_then_select(block(), &selection, &divisors, &pool, "store", kept)
+                .unwrap();
+            assert_eq!(
+                got.layers.keys().collect::<Vec<_>>(),
+                expected.layers.keys().collect::<Vec<_>>()
+            );
+            for (name, layer) in &expected.layers {
+                assert_eq!(&got.layers[name], layer, "layer {name}, genes {selected:?}");
+            }
+        }
+        // A normalize_total of a layer the pass writes does not qualify.
+        let after_log1p: Vec<MapElementwise> = serde_json::from_str(
+            r#"[{"op": {"op": "log1p"}, "layer": "counts", "into": "log1p"},
+                {"op": {"op": "normalize_total", "target_sum": 10.0}, "layer": "log1p", "into": "norm"}]"#,
+        )
+        .unwrap();
+        let maps = ElementwiseMaps::new(after_log1p, None);
+        assert!(maps.divisors_before_selection(&block()).is_none());
+    }
+
+    #[test]
     fn normalize_total_scales_each_row_to_the_target() {
         let pool = CellBlockPool::new(2);
         let block = map_block(
@@ -346,6 +514,7 @@ mod tests {
             },
             &counts(),
             &pool,
+            None,
             None,
         )
         .unwrap();
@@ -365,6 +534,7 @@ mod tests {
             &block,
             &pool,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(values(&output), [-1.0, 1.0]);
@@ -383,6 +553,7 @@ mod tests {
             },
             &block,
             &pool,
+            None,
             None,
         )
         .unwrap();
@@ -411,6 +582,7 @@ mod tests {
             &block,
             &pool,
             None,
+            None,
         )
         .unwrap();
         // scanpy 1.12.5 on this uint32 row.
@@ -435,7 +607,7 @@ mod tests {
     #[test]
     fn log1p_is_kyto_log1p() {
         let pool = CellBlockPool::new(2);
-        let block = map_block(ElementwiseOp::Log1p, &counts(), &pool, None).unwrap();
+        let block = map_block(ElementwiseOp::Log1p, &counts(), &pool, None, None).unwrap();
         assert_eq!(
             values(&block),
             [crate::log1p(1.0), crate::log1p(3.0), crate::log1p(2.0)]
@@ -453,7 +625,7 @@ mod tests {
             n as u64,
         )
         .unwrap();
-        let output = map_block(ElementwiseOp::Log1p, &block, &pool, None).unwrap();
+        let output = map_block(ElementwiseOp::Log1p, &block, &pool, None, None).unwrap();
         let expected: Vec<f32> = (0..n).map(|value| crate::log1p(value as f32)).collect();
         assert_eq!(values(&output), expected);
     }

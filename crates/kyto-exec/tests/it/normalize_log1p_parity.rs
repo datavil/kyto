@@ -163,8 +163,13 @@ fn run(
     // One fused node over the scan: statistics passes only for the median.
     let fused = physical.optimized().nodes().len();
     assert_eq!(fused, 2, "scan and one fused pass:\n{physical}");
-    let expected_passes = if target_sum.is_some() { 1 } else { 2 };
-    assert_eq!(physical.estimate().passes(), expected_passes, "{physical}");
+    // The median's two passes read the store once: it is held (task 12.10).
+    assert_eq!(physical.estimate().passes(), 1, "{physical}");
+    assert_eq!(
+        physical.executions()[0].holds_input(),
+        target_sum.is_none(),
+        "{physical}"
+    );
     let stream = Pipeline::new(&physical, 0)
         .unwrap()
         .run(ExecuteOptions::new(NonZeroUsize::new(threads).unwrap()))

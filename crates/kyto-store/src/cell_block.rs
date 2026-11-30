@@ -256,6 +256,73 @@ impl CellBlock {
         Ok(Self::new(parts.indptr, parts.indices, parts.data, n_genes))
     }
 
+    /// Build a block from filled buffers whose `indptr` and `indices` are a copy of
+    /// `like`'s (a value-by-value map of `like`, task 12.10), over `like`'s genes.
+    ///
+    /// Checks the copy by comparing the buffers with `like`'s (a `memcmp`) and the
+    /// number of values, instead of walking every row as [`CellBlock::from_parts`]
+    /// does: `like` already holds the invariants.
+    ///
+    /// # Errors
+    /// `KY-E117` if `indptr` or `indices` differ from `like`'s, or `data` has another
+    /// length.
+    pub fn from_parts_like(parts: CellBlockParts, like: &CellBlock) -> Result<Self, KytoError> {
+        let invalid = |problem: &str| {
+            Err(KytoError::InvalidCellBlock {
+                context: "CellBlock::from_parts_like".to_owned(),
+                problem: problem.to_owned(),
+            })
+        };
+        if parts.indptr.as_slice() != like.indptr() {
+            return invalid("indptr is not the indptr of the block it maps");
+        }
+        if parts.indices.as_slice() != like.indices() {
+            return invalid("indices are not the indices of the block it maps");
+        }
+        if parts.data.len() != like.indices().len() {
+            return invalid("there are not as many values as indices");
+        }
+        Ok(Self::new(
+            parts.indptr,
+            parts.indices,
+            parts.data,
+            like.n_genes,
+        ))
+    }
+
+    /// A copy of this block in `parts`' buffers (emptied first, their capacity kept):
+    /// a held block handed to a later pass in pooled buffers (task 12.10). Unchecked:
+    /// the copy holds this block's invariants.
+    pub fn copy_into(&self, parts: CellBlockParts) -> CellBlock {
+        let CellBlockParts {
+            mut indptr,
+            mut indices,
+            data,
+        } = parts;
+        indptr.clear();
+        indptr.extend_from_slice(self.indptr.as_slice());
+        indices.clear();
+        indices.extend_from_slice(self.indices.as_slice());
+        let data = match (&self.data, data.into_cleared(self.dtype())) {
+            (CellData::F32(values), CellData::F32(mut copy)) => {
+                copy.extend_from_slice(values.as_slice());
+                CellData::F32(copy)
+            }
+            (CellData::U32(values), CellData::U32(mut copy)) => {
+                copy.extend_from_slice(values.as_slice());
+                CellData::U32(copy)
+            }
+            // `into_cleared` gave the buffer this block's dtype.
+            (CellData::F32(values), CellData::U32(_)) => {
+                CellData::F32(AlignedBuffer::from(values.as_slice()))
+            }
+            (CellData::U32(values), CellData::F32(_)) => {
+                CellData::U32(AlignedBuffer::from(values.as_slice()))
+            }
+        };
+        Self::new(indptr, indices, data, self.n_genes)
+    }
+
     /// The block's buffers, values kept (no copy), to reuse or rebuild a block from.
     pub fn into_parts(self) -> CellBlockParts {
         CellBlockParts {
@@ -495,5 +562,20 @@ mod tests {
         assert!(problem(&[0, 1], &[3], 1, 3).contains("not below n_genes = 3"));
         assert!(problem(&[0, 2], &[2, 1], 2, 3).contains("follows 2"));
         assert!(problem(&[0, 2], &[1, 1], 2, 3).contains("follows 1"));
+    }
+
+    #[test]
+    fn a_copy_into_used_buffers_equals_the_block() {
+        let block =
+            CellBlock::from_f32(vec![0, 2, 2, 3], vec![0, 4, 1], vec![1.5, 0.5, 2.0], 5).unwrap();
+        // Buffers of another dtype and longer contents: emptied, then filled.
+        let used = CellBlock::from_u32(vec![0, 4], vec![0, 1, 2, 3], vec![7; 4], 9)
+            .unwrap()
+            .into_parts();
+        let copy = block.copy_into(used);
+        assert_eq!(copy, block);
+        let counts = CellBlock::from_u32(vec![0, 1], vec![2], vec![3], 4).unwrap();
+        let copy = counts.copy_into(copy.into_parts());
+        assert_eq!(copy, counts);
     }
 }

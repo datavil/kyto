@@ -129,6 +129,10 @@ impl PhysicalPlan {
     /// flight). The estimate is the model (task 4.6): what it does not count (the
     /// process's own memory, threads' scratch) is not in the limit.
     ///
+    /// The held store (task 12.10, [`PhysicalOptions::hold_store_bytes`]) is kept only
+    /// when the plan fits with it at the blocks given; otherwise the search runs with
+    /// the store read on every pass.
+    ///
     /// With [`PhysicalOptions::hold_inputs`], held inputs (task 5.12) come first: the
     /// search runs with them held, and only if no combination fits does it run again
     /// with every pass streamed (reading the store once matters more than block size).
@@ -142,6 +146,18 @@ impl PhysicalPlan {
         options: PhysicalOptions,
         limit: MemoryLimit,
     ) -> Result<Self, KytoError> {
+        // The held store (task 12.10) is kept only if the plan fits with it at the
+        // blocks given: smaller blocks would not pay for it.
+        if options.hold_store_bytes > 0 {
+            let plan = Self::new(optimized.clone(), options);
+            if plan.estimate().peak_memory() <= limit.bytes() {
+                return Ok(plan);
+            }
+        }
+        let options = PhysicalOptions {
+            hold_store_bytes: 0,
+            ..options
+        };
         match Self::fit_blocks(optimized.clone(), options, limit) {
             Ok(plan) => Ok(plan),
             Err(held_smallest) if options.hold_inputs => {

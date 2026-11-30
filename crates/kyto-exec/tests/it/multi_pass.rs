@@ -120,9 +120,12 @@ fn threads(threads: usize) -> ExecuteOptions {
     ExecuteOptions::new(NonZeroUsize::new(threads).unwrap())
 }
 
+/// Every pass streams from the store (no held store, task 12.10), so the reads count
+/// the passes the plan makes.
 fn options() -> PhysicalOptions {
     PhysicalOptions {
         blocks_in_flight: NonZeroU64::new(2).unwrap(),
+        hold_store_bytes: 0,
         ..PhysicalOptions::default()
     }
 }
@@ -639,6 +642,22 @@ fn a_median_normalize_total_runs_a_statistics_pass_then_its_apply_pass() {
             );
             assert_eq!(passes(&reads, &one_pass), 2);
             assert_eq!(physical.estimate().passes(), 2);
+        }
+        // Holding the store (task 12.10): one read of it, the same blocks.
+        let held = physical_plan(
+            std::slice::from_ref(&output),
+            rules,
+            PhysicalOptions {
+                hold_store_bytes: u64::MAX,
+                ..options()
+            },
+        );
+        assert_eq!(held.estimate().passes(), 1);
+        assert_eq!(held.estimate().passes_saved(), 1);
+        for n_threads in [1, 3] {
+            let (blocks, _, reads) = run(&held, &storage, threads(n_threads));
+            assert!(rows_of(&blocks, "log1p") == expected, "{rules:?} held");
+            assert_eq!(passes(&reads, &one_pass), 1);
         }
     }
     // A median alone, as the output.

@@ -2,7 +2,7 @@
 
 Usage: ``kyto_steps.py STORE OUT [--threads 1,4,10] [--repeats 3] [--with-write]
 [--search exact|approximate] [--device cpu|wgpu|auto] [--sink zarr|h5ad]
-[--only-write]``.
+[--only-write] [--until STEP]``.
 
 Each plan prefix of ``kyto_breakdown.py`` (QC and filters, + normalize and ``log1p``,
 + HVG, + PCA, + neighbours, + Leiden, + UMAP) runs in a fresh process, streamed to
@@ -12,6 +12,8 @@ they include any pass the step adds over the store. ``--with-write`` adds the fu
 plan run by ``sink_zarr`` (``--sink h5ad``: ``sink_h5ad``) to ``OUT``; ``write`` is its
 median minus the UMAP prefix's. ``--device`` ends every prefix with ``on(device=...)``
 (task 12.1: the Metal paths of 9.2, 9.8 and 9.10 through ``wgpu``).
+``--until`` stops after that step's prefix (task 12.10: ``--until pca`` times the
+preprocessing alone).
 A prefix's ``peak_mb`` is its process's peak RSS: the peak of the plan up to that step.
 
 Prints one JSON line per thread count.
@@ -188,8 +190,15 @@ def main() -> None:
         action="store_true",
         help="run only the UMAP prefix and the full plan to the sink (write's time)",
     )
+    parser.add_argument(
+        "--until",
+        choices=STEPS,
+        help="run the prefixes up to this step only (task 12.10: preprocessing)",
+    )
     arguments = parser.parse_args()
     step_names = [*STEPS, "write"] if arguments.with_write else list(STEPS)
+    if arguments.until is not None:
+        step_names = list(STEPS[: STEPS.index(arguments.until) + 1])
     if arguments.only_write:
         step_names = ["umap", "write"]
     for threads in (int(count) for count in arguments.threads.split(",")):

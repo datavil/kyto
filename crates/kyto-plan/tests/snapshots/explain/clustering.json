@@ -204,7 +204,7 @@
         "apply_pass": true,
         "blocks": "cells",
         "block_cells": 4096,
-        "holds_input": false
+        "holds_input": true
       }
     ]
   }

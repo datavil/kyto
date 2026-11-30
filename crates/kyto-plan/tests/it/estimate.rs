@@ -51,7 +51,21 @@ fn scan() -> Arc<Plan> {
     scan_of(N_CELLS, N_GENES, 2_000_000)
 }
 
+/// The store read on every pass (held inputs as the default holds them): the models
+/// below; the held store (task 12.10) has tests of its own.
+fn store_read_each_pass() -> PhysicalOptions {
+    PhysicalOptions {
+        hold_store_bytes: 0,
+        ..PhysicalOptions::default()
+    }
+}
+
 fn estimate(outputs: &[Output]) -> CostEstimate {
+    physical_plan(outputs, OptimizeOptions::ALL, store_read_each_pass()).estimate()
+}
+
+/// The estimate with the default options: the store held when read more than once.
+fn estimate_default(outputs: &[Output]) -> CostEstimate {
     physical_plan(outputs, OptimizeOptions::ALL, PhysicalOptions::default()).estimate()
 }
 
@@ -332,10 +346,60 @@ fn statistics_passes_stream_again_and_a_final_pass_reads_the_layers() {
     let unfused = physical_plan(
         &[Output::all(&pca)],
         OptimizeOptions::NONE,
-        PhysicalOptions::default(),
+        store_read_each_pass(),
     )
     .estimate();
     assert_eq!(unfused.passes(), held.passes());
+}
+
+#[test]
+fn a_held_store_reads_the_store_once_and_is_resident() {
+    // Task 12.10: median 1 statistics pass, PCA's held input read once, the final pass:
+    // 3 passes over the store, held in the scan as read: `counts`' entries (`uint32`
+    // values, `u32` indices), 8 bytes a cell of `indptr` and of table position, and
+    // per block (3) the held block's overhead.
+    let normalized = scan()
+        .normalize_total(None, Some("counts"), "normalized")
+        .unwrap()
+        .log1p(Some("normalized"), "log1p")
+        .unwrap();
+    let pca = normalized.pca(Some("log1p"), "X_pca", 50, 0, None).unwrap();
+    let output = [Output::all(&pca)];
+    let each_pass = estimate(&output);
+    let held = estimate_default(&output);
+    let store_bytes = 2_000_000 * 8 + N_CELLS * 8 + 3 * HELD_BLOCK_BYTES + N_CELLS * 8;
+    assert_eq!(held.passes(), 1);
+    assert_eq!(held.passes_saved(), each_pass.passes_saved() + 2);
+    assert_eq!(held.bytes_read(), PASS_BYTES);
+    assert_eq!(held.held_memory(), each_pass.held_memory() + store_bytes);
+    assert_eq!(
+        held.resident_memory(),
+        each_pass.resident_memory() + store_bytes
+    );
+    assert_eq!(held.block_memory(), each_pass.block_memory());
+    // Above the cap, or with held inputs off, the store is read on every pass.
+    for options in [
+        PhysicalOptions {
+            hold_store_bytes: store_bytes - 1,
+            ..PhysicalOptions::default()
+        },
+        PhysicalOptions {
+            hold_inputs: false,
+            ..PhysicalOptions::default()
+        },
+    ] {
+        let plan = physical_plan(&output, OptimizeOptions::ALL, options);
+        assert!(!plan.executions()[0].holds_input());
+        assert!(plan.estimate().passes() > 1);
+    }
+    let at_cap = PhysicalOptions {
+        hold_store_bytes: store_bytes,
+        ..PhysicalOptions::default()
+    };
+    assert!(physical_plan(&output, OptimizeOptions::ALL, at_cap).executions()[0].holds_input());
+    // One pass over the store holds nothing.
+    let one_pass = estimate_default(&[Output::all(&scan())]);
+    assert_eq!((one_pass.passes(), one_pass.held_memory()), (1, 0));
 }
 
 #[test]
@@ -676,7 +740,7 @@ fn an_enum_column_holds_its_categories() {
     // Reading only the gene column: no layer streams, the table read is the blocks
     // term.
     let output = Output::members(&two, [Member::GeneColumn("symbol".into())]).unwrap();
-    let reading = physical_plan(&[output], OptimizeOptions::ALL, PhysicalOptions::default())
+    let reading = physical_plan(&[output], OptimizeOptions::ALL, store_read_each_pass())
         .estimate()
         .block_memory();
     assert_eq!(reading, 2 * symbol * 3 / 2);

@@ -11,4 +11,4 @@ optimized plan
   #3 SCALE "logn" -> "scaled" zero_center=true max_value=10 <- #2 (node 4) [device=cpu passes=2 (statistics=1 apply=1) blocks=4096 cells]
   #2 HIGHLY_VARIABLE_GENES "counts" flavor=seurat_v3 n_top_genes=3 batch_key="batch" <- #1 (node 3) [device=cpu passes=2 (statistics=2 apply=0) blocks=4096 cells input held]
   #1 FUSED_ELEMENTWISE [NORMALIZE_TOTAL "counts" -> "norm" target_sum=10000; LOG1P "norm" -> "logn"] keeps ["logn", "norm"] <- #0 (node 1, 2) [device=cpu passes=1 blocks=4096 cells]
-  #0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells]
+  #0 SCAN "synthetic.kyto" (24 cells x 6 genes) reads [layer:counts, layer:log1p, cells:batch, cells:score, cells:total_counts, genes:mean, genes:symbol, embedding:PCs, embedding:X_pca, graph:connectivities] (node 0) [device=cpu passes=1 blocks=4096 cells input held]

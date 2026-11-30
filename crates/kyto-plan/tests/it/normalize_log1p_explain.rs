@@ -76,8 +76,12 @@ fn explain_shows_one_fused_pass() {
             2,
             "the scan and the fused pass only:\n{text}"
         );
-        // Passes over the store: the fused pass, after a statistics pass for the median.
-        let physical = plan.physical(PhysicalOptions::default());
+        // Passes over the store: the fused pass, after a statistics pass for the median
+        // (each reading the store: no held store, task 12.10).
+        let physical = plan.physical(PhysicalOptions {
+            hold_store_bytes: 0,
+            ..PhysicalOptions::default()
+        });
         assert_eq!(physical.estimate().passes(), passes, "{text}");
     }
 }

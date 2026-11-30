@@ -77,6 +77,12 @@ fn write_store(target: &Path) {
 /// A median `normalize_total` then `log1p`, reading `log1p`, in blocks of 64 cells:
 /// one statistics pass, then the output's stream.
 fn physical(store: &Path) -> PhysicalPlan {
+    physical_holding(store, 0)
+}
+
+/// [`physical`] holding the store when it takes at most `hold_store_bytes` (task
+/// 12.10; 0 never).
+fn physical_holding(store: &Path, hold_store_bytes: u64) -> PhysicalPlan {
     let schema = open_atlas_schema(store).unwrap();
     let gene_ids = GeneIds::new(read_ids(store, TableAxis::Genes, schema.n_genes).unwrap());
     let plan = Plan::scan(store.display().to_string(), schema, gene_ids)
@@ -88,6 +94,9 @@ fn physical(store: &Path) -> PhysicalPlan {
     let options = PhysicalOptions {
         blocks_in_flight: NonZeroU64::new(IN_FLIGHT).unwrap(),
         max_block_cells: NonZeroU64::new(BLOCK_CELLS),
+        // `physical`: every pass reads the store, so the cancels land in the pass they
+        // test (a held store, task 12.10, reads it all in a pass of its own first).
+        hold_store_bytes,
         ..PhysicalOptions::default()
     };
     physical_plan(&[output], OptimizeOptions::ALL, options)
@@ -285,4 +294,61 @@ fn a_run_cancelled_before_it_starts_reads_nothing() {
     assert!(matches!(result, Err(KytoError::Cancelled { done: 0, total }) if total == 2 * N_CELLS));
     assert_eq!(storage.data_reads.load(Ordering::SeqCst), 0);
     assert_runs_to_the_end(&physical);
+}
+
+/// Collect a stream's blocks.
+fn blocks(stream: kyto_exec::BlockStream) -> Vec<kyto_exec::PipelineBlock> {
+    stream.map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_held_store_counts_its_read_and_streams_the_same_blocks() {
+    let work = tempfile::tempdir().unwrap();
+    let store = work.path().join("atlas.kyto");
+    write_store(&store);
+    let held = physical_holding(&store, u64::MAX);
+    let scan = held.executions().first().unwrap();
+    assert!(scan.holds_input(), "{held}");
+    let control = RunControl::new();
+    let stream = Pipeline::new(&held, 0)
+        .unwrap()
+        .run(options(&control))
+        .unwrap();
+    let from_memory = blocks(stream);
+    // The store's read, the statistics pass and the output's stream.
+    assert_eq!(
+        control.progress(),
+        Progress {
+            done: 3 * N_CELLS,
+            total: 3 * N_CELLS
+        }
+    );
+    let streamed = blocks(
+        Pipeline::new(&physical(&store), 0)
+            .unwrap()
+            .run(options(&RunControl::new()))
+            .unwrap(),
+    );
+    assert_eq!(from_memory, streamed);
+}
+
+#[test]
+fn a_cancel_while_the_store_is_held_stops_the_run() {
+    let work = tempfile::tempdir().unwrap();
+    let store = work.path().join("atlas.kyto");
+    write_store(&store);
+    let control = RunControl::new();
+    let storage = CancellingStore {
+        inner: FilesystemStore::new(&store).unwrap(),
+        control: control.clone(),
+        cancel_at: 1,
+        data_reads: AtomicU64::new(0),
+    };
+    let result = Pipeline::new(&physical_holding(&store, u64::MAX), 0)
+        .unwrap()
+        .run_on(Arc::new(storage), options(&control));
+    assert!(
+        matches!(result, Err(KytoError::Cancelled { total, .. }) if total == 3 * N_CELLS),
+        "{result:?}"
+    );
 }
