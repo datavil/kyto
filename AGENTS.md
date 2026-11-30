@@ -71,7 +71,8 @@ decision recorded in the plan.
   session is the maestro and does not implement tasks itself. It starts one sub-session
   per plan item. Items that don't share code or need clean timings may run in parallel
   (at most 3–4 at once, each in its own worktree, rebased onto `main` before its
-  commit); performance tasks that benchmark run alone. The maestro lands a session only
+  commit); performance tasks may run beside others, timing under `interleave.py`'s lock
+  (see "Timing on a busy machine" below). The maestro lands a session only
   after it has fully finished (Done-when check, local gate, bug hunt, commit).
   (Parallel runs allowed by the user, Nov 20, 2026.) Features and correctness come
   first: speed tasks wait for milestone M6 (plan section 12), which starts once M3 to
@@ -87,6 +88,20 @@ decision recorded in the plan.
   scanpy or Seurat (time and peak memory, under golden rule 8). The numbers go in
   [performance.md](performance.md) in the same commit, including the cases where kyto
   loses.
+- **Timing on a busy machine (decided by the user, Nov 30, 2026).** The benchmark Mac
+  is also the user's daily machine: never ask the user to close apps, and don't wait
+  for a quiet machine. Time every comparison with
+  `benchmarks/scanpy_workflow/interleave.py`:
+  - the arms (before, after, scanpy) run interleaved round by round, at least 5 rounds,
+    so background load falls on every arm alike;
+  - CPU time (user + system) is recorded beside wall time;
+  - the load and the busiest other process are logged per run, and a run whose load
+    moved by more than 3 is dropped;
+  - one lock file means only one session times at once, with no maestro "go" needed.
+
+  Report the medians and the ratios between arms. Judge a stop condition on those
+  ratios applied to the quiet baseline of task 12.1, and say so in `performance.md`.
+  Run background builds and tests under `nice -n 10` (or `taskpolicy -b`).
 - **Parity.** The results of workflows and functions are compared with scanpy or Seurat
   to check correctness. They are references, not ground truth. If you are confident in
   kyto's approach and the results still differ, ask the user, or start another agent to
