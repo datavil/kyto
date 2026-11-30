@@ -263,15 +263,14 @@ fn devices_auto_runs_the_same_bits_and_named_gpus_are_refused_first() {
         (DeviceRequest::Metal, Devices::CPU_ONLY, "KY-E504"),
     ];
     // A GPU "found" (injected) by a build without its runtime: the maps are placed on
-    // it, and its kernels cannot start.
+    // it, and its kernels cannot start. `auto` leaves Metal to the CPU (task 12.7), so it
+    // is tried on a found Vulkan, where it picks the GPU.
     if !cfg!(feature = "wgpu") {
-        for request in [
-            DeviceRequest::Metal,
-            DeviceRequest::Wgpu,
-            DeviceRequest::Auto,
-        ] {
+        for request in [DeviceRequest::Metal, DeviceRequest::Wgpu] {
             cases.push((request, mac, "KY-E505"));
         }
+        let vulkan = Devices::new(false, Some(WgpuBackend::Vulkan));
+        cases.push((DeviceRequest::Auto, vulkan, "KY-E505"));
     }
     for (request, devices, code) in cases {
         let error = Pipeline::new(&on(request, devices), 0).err().unwrap();
@@ -351,6 +350,13 @@ fn a_chain_alternating_devices_runs_like_the_cpu() {
         .iter()
         .map(|execution| execution.device().unwrap().is_gpu())
         .collect();
+    if !found.cuda() && found.wgpu() == Some(kyto_gpu::WgpuBackend::Metal) {
+        // Task 12.7: `auto` keeps every step off Metal (measured slower than the CPU),
+        // so it gives the CPU's bits.
+        assert_eq!(placed, [false; 4], "{devices}");
+        assert!(run(&plan) == cpu, "auto on metal: the cpu's bits");
+        return;
+    }
     // scan, maps (gpu), filter (cpu), normalize_total (gpu).
     assert_eq!(placed, [false, true, false, true], "{devices}");
     let on_gpu = run(&plan);

@@ -29,7 +29,10 @@ mod launch;
 mod launch_matrix;
 mod probe;
 
-pub use backend::{APPROXIMATE_NEIGHBORS, Agreement, BACKENDS, Backend, Cpu, Cuda, Runtime, Wgpu};
+pub use backend::{
+    APPROXIMATE_NEIGHBORS, Agreement, BACKENDS, Backend, Cpu, Cuda, METAL_AUTO_KERNELS, Runtime,
+    Wgpu,
+};
 pub use device::{Device, Devices, WgpuBackend};
 pub use launch::{DeviceKernels, RowValues};
 pub use launch_matrix::{NEAREST_TILE_BYTES, PairSums, PairwiseKey, SparseRows};

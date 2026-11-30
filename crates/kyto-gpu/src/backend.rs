@@ -106,6 +106,18 @@ pub const WGPU_KERNELS: &[&str] = &[
     "neighbors",
 ];
 
+/// The operations `device="auto"` moves to a Metal GPU (wgpu's Metal backend): none.
+/// Task 12.7 measured every Metal kernel slower than kyto's own CPU on an Apple M4, on 1
+/// and on 10 threads (50k cells): QC 1.3x to 1.8x, `normalize_total` + `log1p` 1.8x to
+/// 3.3x, `pca` 1.05x to 1.7x, exact `neighbors` 10x to 38x (`performance.md`, "The
+/// Metal paths"). On unified memory a per-block map costs the CPU about 1 ns a value in
+/// cache, less than a GPU call's copies and submit, and the matrix kernels' exact `f32`
+/// pairs lose to the CPU's `f64` on 10 cores. A named device (`on(device="metal")`)
+/// still runs every kernel of [`WGPU_KERNELS`]. Add an operation here only when it is
+/// measured faster than the CPU at every thread count: `auto` must not depend on the
+/// threads (R11), since a GPU result is close to the CPU's, not equal.
+pub const METAL_AUTO_KERNELS: &[&str] = &[];
+
 /// The operation of a `neighbors` step with `search="approximate"` (cluster blocks,
 /// 12.11): no GPU has a kernel for it, so `auto` keeps it on the CPU and a named GPU
 /// refuses it (`KY-E501`). Exact search is `neighbors`.
@@ -237,6 +249,18 @@ impl Device {
     pub fn has_kernel(self, operation: &str) -> bool {
         Runtime::of(self).backend().has_kernel(operation)
     }
+
+    /// Whether `device="auto"` runs `operation` here: it has the kernel and the kernel
+    /// is not measured slower than the CPU. On Metal only [`METAL_AUTO_KERNELS`]
+    /// (task 12.7); on the CPU, CUDA, Vulkan and DX12 every kernel (not measured there).
+    pub fn auto_picks(self, operation: &str) -> bool {
+        match self {
+            Self::Wgpu(WgpuBackend::Metal) => {
+                METAL_AUTO_KERNELS.contains(&operation) && self.has_kernel(operation)
+            }
+            _ => self.has_kernel(operation),
+        }
+    }
 }
 
 /// A CUDA GPU, if the driver library loads, initializes and counts at least one device.
@@ -335,6 +359,29 @@ mod tests {
         assert_eq!(
             (Wgpu.built(), Wgpu.feature()),
             (cfg!(feature = "wgpu"), Some("wgpu"))
+        );
+    }
+
+    #[test]
+    fn auto_leaves_every_metal_kernel_to_the_cpu_and_picks_the_rest() {
+        let metal = Device::Wgpu(WgpuBackend::Metal);
+        for operation in WGPU_KERNELS {
+            assert!(metal.has_kernel(operation), "{operation}");
+            assert!(!metal.auto_picks(operation), "{operation}");
+        }
+        for gpu in [
+            Device::Cuda,
+            Device::Wgpu(WgpuBackend::Vulkan),
+            Device::Wgpu(WgpuBackend::Dx12),
+        ] {
+            assert!(gpu.auto_picks("pca") && gpu.auto_picks("log1p"));
+            assert!(!gpu.auto_picks(APPROXIMATE_NEIGHBORS) && !gpu.auto_picks("scale"));
+        }
+        assert!(Device::Cpu.auto_picks("scale"));
+        assert!(
+            METAL_AUTO_KERNELS
+                .iter()
+                .all(|operation| WGPU_KERNELS.contains(operation))
         );
     }
 

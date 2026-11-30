@@ -945,7 +945,7 @@ Seconds, `kyto / scanpy (kyto/scanpy)`; **bold** where kyto takes more than 1.2x
 | **total**, exact (scanpy read through write; kyto the plan to `sink_zarr`) | 47.83 / 18.93 (**2.53x**) | 25.27 / 18.46 (**1.37x**) | 21.77 / 18.29 (1.19x) | - | - | 2,018 / - |
 | **total**, kyto approximate | 30.69 / 18.93 (**1.62x**) | 23.98 / 18.46 (**1.30x**) | 23.11 / 18.29 (**1.26x**) | 1,332 / - | 991 / - | 950 / - |
 
-Metal (`on(device="auto")`: QC, normalize, log1p, PCA and exact neighbours on the GPU), 50k, seconds `kyto Metal / kyto CPU`:
+Metal (`on(device="auto")` before task 12.7, which now keeps every step on the CPU: QC, normalize, log1p, PCA and exact neighbours on the GPU, as `device="metal"` still runs them), 50k, seconds `kyto Metal / kyto CPU`:
 
 | Step | 1 thr | 4 thr | 10 thr |
 |---|---|---|---|
@@ -1003,7 +1003,7 @@ game client idling at about 70% of one core throughout.
 | scanpy, try 3 | **killed during `read_h5ad`**, swap cap 4 GB | 114 | 6.8 GB | 4.0 GB |
 | kyto CPU, exact (first pass) | finished | 2,018 | 6.0 GB | - |
 | kyto CPU, approximate (first pass) | finished | 950 | 6.1 GB | - |
-| kyto Metal (`device="auto"`), exact | **killed at the 60-minute limit**, no output: about 5 minutes of CPU work, then about 55 minutes GPU-bound (the process at about 1% CPU) in exact neighbours | 3,600 | 3.7 GB | 0 |
+| kyto Metal (`device="auto"` before 12.7), exact | **killed at the 60-minute limit**, no output: about 5 minutes of CPU work, then about 55 minutes GPU-bound (the process at about 1% CPU) in exact neighbours | 3,600 | 3.7 GB | 0 |
 
 So at 1M cells on this 16 GB Mac, scanpy cannot hold the data (RSS reads low because macOS
 compresses memory before it swaps; each try was stopped while swap was climbing at
@@ -2129,6 +2129,170 @@ embedding read; load average 4 to 5, so not the quiet benchmark):
 - **50k on 10 threads: met** (0.222 s against 0.25 s), 9% under exact search. Approximate search is
   now faster than scanpy's pynndescent on 4 and 10 threads, and about as fast on 1, with a recall
   of 1.0 against pynndescent's 0.889 on this data.
+
+## The Metal paths (task 12.7)
+
+### Profile (phase 1, Nov 30, 2026)
+
+At `1e5a3ea`, release extension with `--features wgpu` and line tables, 50k suite data,
+`kyto_steps.py` (median of 3, fresh process per prefix). Before each timed run, a gate waited
+until no `rustc`, `cargo`, `nextest` or 12.10 process was running and the 1-minute load was
+under 4. No run overlapped one (`kyto-12-7/phase1/overlap.log` is empty). Load 1.6 to 3.6.
+Script: `kyto-12-7/profile_12_7.sh` on the ZKT7 volume.
+
+| Step, 50k (s) | auto before the change (Metal) / cpu, 1 thread | auto before (Metal) / cpu, 10 threads |
+|---|---|---|
+| qc_filter | 1.13 / 0.89 (**1.27x**) | 0.38 / 0.21 (**1.81x**) |
+| normalize_log1p | 0.43 / 0.24 (**1.76x**) | 0.24 / 0.07 (**3.34x**) |
+| hvg (its pass runs the maps again) | 2.08 / 1.66 (**1.25x**) | 0.80 / 0.45 (**1.78x**) |
+| pca | 3.05 / 2.91 (1.05x) | 1.30 / 0.76 (**1.70x**) |
+| neighbours, exact | 10.30 / 1.00 (**10.3x**) | 10.12 / 0.27 (**37.9x**) |
+
+So `auto` loses on every step it moves, at both thread counts. Since 12.4, exact neighbours on
+the CPU are 10x faster than on Metal on 1 thread, and 38x faster on 10 threads.
+
+**Hotspots** (`samply`, the Metal run through PCA, CPU seconds summed over threads):
+
+| Profile | In the GPU calls | Top self time there |
+|---|---|---|
+| 10 threads | 7.66 of 16.2 | `memmove` (host copies) 2.75 s; CubeCL `submit_inner` 2.54 s and `submit_blocking` 0.54 s (ten threads queue on one device channel); waits on the GPU (`semaphore_wait_trap`) 1.27 s |
+| 1 thread | 1.53 of 6.1 | `memmove` 0.84 s; waits 0.65 s |
+| PCA stage, 10 threads | 2.21 | `submit_inner` 0.63 s, `memmove` 0.58 s, waits 0.37 s, `pca::gpu::fold` (the per-fold CSR copy) 0.21 s, the per-fold CSC build 0.13 s |
+
+**Metal timing** (`kyto-12-7/metal_timing.rs` on the ZKT7 volume, run as an example of `kyto-gpu`; not committed). Per call, a block of
+1,420 values a row, wgpu on Metal, median of 15, in milliseconds:
+
+| Rows | GPU row sums | GPU divide | GPU `log1p` | host row sums (scalar `f64`, 1 thread) |
+|---|---|---|---|---|
+| 1 | 0.76 | 0.31 | 0.29 | 0.001 |
+| 1,024 | 1.84 | 3.04 | 1.77 | 0.65 |
+| 4,096 (one store cell block) | 5.02 | 11.0 | 6.39 | 2.61 |
+
+PCA's products, split with a device sync between phases (temporary instrumentation, since
+reverted), on one fold of 50,000 rows x 400 values over 2,000 genes, width 60:
+
+| Product | Host prep | Upload | Kernel | Download | Total |
+|---|---|---|---|---|---|
+| `X D` | (in upload) | 30 ms | 27 ms | 2 ms | 60 ms |
+| `X^T D` | 65 ms (CSC build) | 32 ms | 34 ms | 0.5 ms | 127 ms |
+
+On 10 threads the CPU does the same product in about 16 ms. That estimate comes from 5.15: the 11
+passes' folds take about 0.35 s for two products a pass.
+
+### Cause
+
+1. **Fixed cost per call.** Each call has about 0.3 to 0.8 ms of fixed cost: buffer creation,
+   wgpu's staging copy, a submit, and a blocking read. On 10 threads every call also queues on
+   CubeCL's one device channel. `submit_inner` alone is a third of the GPU calls' CPU time.
+2. **Copies.** Every block is copied in and back once per kernel (9.6's rule 5).
+   - `normalize_total` uploads the values twice and builds and uploads a 4-byte row index per
+     value. `log1p` then makes another round trip.
+   - At 50k that is about 2 GB of `memmove` for 285 MB of counts.
+   - PCA rebuilds each fold's CSR (and a CSC for `X^T D`) on the host, uploads it on all 11
+     passes, and moves the leaf's sums both ways on every fold.
+3. **The maps are too cheap to ship.** On unified memory the CPU has just decoded the block
+   into cache, and `normalize_total` and `log1p` cost about 1 ns a value there. Even with no
+   copies at all, a GPU map would read and write the same bytes from the same DRAM, plus a
+   submit and a wait per block. Nothing is left for the GPU to win.
+4. **The kernels themselves lose to 10 cores.**
+   - They are untiled, and each multiply-add is an exact `f32` pair (TwoProduct and TwoSum,
+     about 20 flops a multiply-add, 9.8's way of reaching `f64`-level sums without `f64`).
+   - At that cost the M4's GPU is at best about 1.5x the 10 cores' NEON `f64`, and sparse
+     access takes most of that away. The `X^T D` kernel alone (34 ms) is 2x the CPU's whole
+     product.
+   - Exact neighbours on Metal still use 9.8's brute force. The CPU's `sgemm` filter (12.4)
+     is O(n²) too, but runs at Accelerate's speed.
+
+### Options
+
+| | Option | Expected gain | Accuracy risk | Effort |
+|---|---|---|---|---|
+| A | **`auto` keeps a step on the CPU where Metal is measured slower.** A table per device, `auto` picks, beside "has a kernel" (`kyto-gpu/src/backend.rs`), read by rule 3 of `device_placement.rs`. On wgpu Metal (unified memory) it starts empty: every step measured above is slower. CUDA unchanged (unmeasured, secondary). `explain` says why: `cpu (auto: faster than metal)`. A named device (`on(device="metal")`) still runs every kernel, and its rules (4, `KY-E501`) are unchanged | `auto` on a Mac runs at the CPU's times: normalize + log1p 3.3x, QC 1.8x, PCA 1.7x, neighbours 10x to 38x faster than today's `auto` | None. `auto` gives the CPU's bits, so the output is identical to `device="cpu"`. The table is fixed per device, never per thread count, because a thread-dependent device would break R11 (GPU PCA is within tolerance of the CPU, not equal) | Small |
+| B | **Cheaper explicit Metal maps.** One upload per block for normalize + `log1p` (fused, no row-index array), buffers reused, one lock around the device instead of a queue, and CubeCL's native Metal runtime (`metal-native`: shared-storage buffers, one `memcpy` each way, no wgpu staging) | GPU maps from 1.8-3.3x the CPU to about 1-1.5x. Still not faster (cause 3), so `auto` stays on the CPU | Low. Same kernels. A runtime change needs 9.2's fast-math check again | Medium |
+| C | **PCA with its held input resident on Metal.** Upload the held CSR and its CSC once per run, not per fold and pass; each leaf one launch; sums kept on the device; tiled kernels | Kernels perhaps 3x faster (to be prototyped). Wins clearly only on 1 thread (2.9 s to maybe 1.2 s); about even on 10. Since `auto` cannot depend on threads (R11), it serves only `device="metal"` | Low: the per-leaf pair sums give today's GPU bits. **Memory:** a device copy of the held input (CSR + CSC) on unified memory, about +200 to 400 MB peak RSS at 50k and +1 to 1.5 GB at 200k, against the memory goal | Large (days) |
+| D | **Exact neighbours on Metal.** Either keep 9.8's path for a named device and leave it out of `auto` (in A), or retire it (`neighbors_gpu.rs`, `nearest_keys`). Porting 12.4's filter to the GPU means an `f32` GEMM there; on unified memory it can at best tie Accelerate's `sgemm` | Retiring: less code; no speed change once A is in | None | Small |
+
+### Recommendation
+
+**A, with D's first form** (keep the Metal neighbours for a named device; `auto` leaves them out).
+On this Mac no Metal path can beat kyto's own 10-thread CPU at the current numerics. A makes
+`auto` stop paying for that, and it gives the Done-when ("`auto` never picks a GPU path that is
+slower than the CPU") at no accuracy risk. B and C only make the explicit `device="metal"` paths
+less slow. C would be the one GPU win (PCA on 1 thread), but it costs memory, which is the other
+half of the goal, and 12.10 is cutting PCA's one-thread fold on the CPU now. If wanted, C should
+become a task of its own after 12.10 lands.
+
+### Proposed stop condition
+
+- **Speed:** `auto` and `cpu` within run-to-run noise (5%) on every step of the 12.1 benchmark at
+  50k (1, 4, 10 threads) and on the 200k data (10 threads).
+- **Accuracy:** `auto`'s store identical to `cpu`'s (SHA-256 per file, `provenance.json` left
+  out), and `device="metal"` still passing `gpu_kernels::` and `gpu_matrix::`.
+- **Docs:** explain and placement tests updated, and `memory/device_probe_placement.md` noted.
+- **Time box:** half a working day.
+
+The maestro approved A with D's first form and this stop condition (Nov 30, 2026); C became the
+unscheduled task 12.13.
+
+### Result (phase 3, Nov 30, 2026)
+
+**What changed:** A, with D's first form.
+- `kyto-gpu` keeps a per-device list of the kernels `auto` may pick (`METAL_AUTO_KERNELS`, empty)
+  and `Device::auto_picks`.
+- Rule 3 of `device_placement.rs` places a step that has a Metal kernel on the CPU, as
+  `Placement::CpuFaster`. `explain` and provenance note it as `auto: cpu faster than metal`.
+- `on(device="metal")` still runs every kernel, the exact neighbours included. CUDA and the other
+  wgpu backends are unchanged.
+
+**How it was run:** release extension with `--features wgpu`, the same harness and the same
+process gate as phase 1. Script: `kyto-12-7/measure_12_7.sh`.
+- First window, 01:59 to 02:19: load 1.9 to 3.7 at each run's start.
+- In that window, the 50k 1-thread `cpu` and `auto` runs overlapped a 12.10 release build and
+  a 12.10 benchmark (`overlap.log`). Both are discarded.
+- Rerun 03:40 to 03:47 (`kyto-12-7/rerun_12_7.sh`): the 1-thread pair, and the 4-thread pair
+  again. No overlap; load 1.6 to 3.5 at each start.
+
+Each cell is `auto` / `cpu` in seconds. Total is the whole prefix through UMAP. Peak is peak RSS
+in MB.
+
+| Data, threads | qc_filter | normalize_log1p | hvg | pca | neighbours, exact | leiden | umap | total | peak MB |
+|---|---|---|---|---|---|---|---|---|---|
+| 50k, 1 | 0.867 / 0.836 | 0.234 / 0.236 | 1.636 / 1.585 | 2.883 / 2.837 | 1.081 / 1.112 | 0.176 / 0.183 | 8.810 / 8.382 | 15.69 / 15.17 (+3.4%) | 756 / 749 |
+| 50k, 4 | 0.298 / 0.296 | 0.099 / 0.086 | 0.573 / 0.586 | 1.058 / 1.036 | 0.348 / 0.359 | 0.168 / 0.164 | 3.337 / 3.328 | 5.88 / 5.86 (+0.4%) | 1051 / 1049 |
+| 50k, 4 (repeat) | 0.310 / 0.300 | 0.137 / 0.079 | 0.569 / 0.596 | 1.012 / 1.129 | 0.350 / 0.342 | 0.146 / 0.146 | 3.470 / 3.356 | 5.99 / 5.95 (+0.7%) | 1064 / 1070 |
+| 50k, 10 | 0.219 / 0.214 | 0.070 / 0.071 | 0.460 / 0.463 | 0.774 / 0.793 | 0.271 / 0.253 | 0.128 / 0.136 | 4.024 / 4.009 | 5.95 / 5.94 (+0.1%) | 969 / 968 |
+| 200k, 10 | 0.735 / 0.750 | 0.255 / 0.248 | 1.743 / 1.747 | 2.585 / 2.659 | 3.488 / 3.566 | 0.845 / 0.800 | 13.565 / 13.645 | 23.22 / 23.42 (−0.9%) | 1836 / 1831 |
+
+Against phase 1's `auto` (Metal) at 50k on 10 threads:
+
+| Step | Before | After |
+|---|---|---|
+| normalize + log1p | 0.24 s | 0.07 s |
+| QC | 0.38 s | 0.22 s |
+| HVG | 0.80 s | 0.46 s |
+| PCA | 1.30 s | 0.77 s |
+| exact neighbours | 10.12 s | 0.27 s |
+
+**Speed, against the stop condition:** met on every whole run (totals within 3.4%) and on
+every step but one.
+- The exception is normalize + log1p at 4 threads: 13 ms and then 58 ms over `cpu`'s 0.08 s.
+- Every per-step time is the difference of two medians from separate processes, so it carries
+  noise of a few tens of ms either way. Other steps in the same runs swing from −10% (PCA, 4
+  threads, repeat) to +7% (neighbours, 10 threads).
+- Both devices run the same CPU code (next point). The exception is therefore noise in a step
+  too short to resolve to 5%, not a cost of `auto`. At 1 and 10 threads, and at 200k, that step
+  is within 3%.
+
+**Accuracy:**
+- The full 50k plan, written by `cpu` and by `auto` at 1 and 10 threads, gives one SHA-256 over
+  every file, `provenance.json` left out (digest `bce5be94b31ebb2c`).
+- The `auto` store's provenance records every step on `cpu`, the steps with a Metal kernel
+  noted `auto: cpu faster than metal`.
+- `device="metal"` still passes `gpu_kernels::`, `gpu_matrix::` and the alternating-device
+  pipeline test.
+
+**Not done:** B (cheaper explicit Metal maps). C is task 12.13 (not scheduled). The Metal
+exact-neighbour path stays for a named device.
 
 ## Reproducing
 

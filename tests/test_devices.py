@@ -6,7 +6,9 @@ names each GPU step's block moves (``cpu->metal->cpu``: blocks live on the host
 between steps); a named GPU without a kernel for one step refuses the whole run with
 ``KY-E501``, never the CPU; and 9.9: ``provenance.json`` records the request, the
 devices found and each step's device; 9.10: a ``with_cells`` or ``filter`` on QC
-metrics runs on a GPU (counts: the CPU's bits).
+metrics runs on a GPU (counts: the CPU's bits). Task 12.7: ``auto`` keeps every step off
+Metal (each Metal kernel measured slower than the CPU) and says so
+(``auto: cpu faster than metal``); ``device="metal"`` still runs them.
 
 The devices found depend on the machine and on the build (the default wheel has no GPU
 feature, so it finds only the CPU); the tests read them from ``explain(format="json")``
@@ -42,6 +44,29 @@ def store(tmp_path: Path) -> Path:
     return target
 
 
+def _auto_gpu(found: str) -> tuple[str | None, str]:
+    """The GPU ``auto`` runs kernel steps on, and the note of a kernel step it keeps on
+    the CPU, for the devices ``found`` (``explain``'s ``found``).
+
+    Parameters
+    ----------
+    found : str
+        The devices found, such as ``"cpu"`` or ``"cpu, metal"``.
+
+    Returns
+    -------
+    tuple[str | None, str]
+        The GPU (``None``: none, or Metal, which ``auto`` leaves to the CPU since 12.7)
+        and the note a step with a GPU kernel shows when it stays on the CPU.
+    """
+    gpu = found.split(", ")[1] if found != "cpu" else None
+    if gpu is None:
+        return None, "auto: no gpu found"
+    if gpu == "metal":
+        return None, "auto: cpu faster than metal"
+    return gpu, "within 1e-6 of cpu"
+
+
 def _plan(store: Path, device: str) -> _kyto.Atlas:
     return kyto.scan(store).log1p(layer="counts", into="log").on(device=device)  # pyright: ignore[reportArgumentType]
 
@@ -52,11 +77,10 @@ def test_explain_names_the_device_of_every_step(store: Path) -> None:
     assert device["requested"] == "auto"
     found = device["found"]
     assert found.startswith("cpu")
-    # log1p has a GPU kernel (9.2): on the first GPU found, noted; else the CPU.
-    gpu = found.split(", ")[1] if found != "cpu" else None
-    device_name, note = (
-        ("cpu", "auto: no gpu found") if gpu is None else (gpu, "within 1e-6 of cpu")
-    )
+    # log1p has a GPU kernel (9.2): on the first GPU found that auto picks, noted;
+    # else the CPU, saying why.
+    gpu, note = _auto_gpu(found)
+    device_name = gpu or "cpu"
     nodes = {node["name"]: node for node in explained["optimized"]["nodes"]}
     assert set(nodes) == {
         "LOG1P",
@@ -86,7 +110,7 @@ def test_auto_runs_on_the_cpu_with_the_same_bits(store: Path) -> None:
     ]
     assert results[0].dtype == results[1].dtype
     found = _plan(store, "auto").explain(format="json")["optimized"]["device"]["found"]
-    if found == "cpu":
+    if _auto_gpu(found)[0] is None:
         np.testing.assert_array_equal(results[0], results[1])
     else:
         # On a GPU (9.2): within 1e-6 relative, not the same bits.
@@ -213,7 +237,7 @@ def test_auto_alternates_devices_and_says_so_at_every_step(store: Path) -> None:
     plan = _alternating(store, "auto")
     explained = plan.explain(format="json")
     found = explained["optimized"]["device"]["found"]
-    gpu = found.split(", ")[1] if found != "cpu" else None
+    gpu, kernel_note = _auto_gpu(found)
     nodes = [(node["name"], node) for node in explained["optimized"]["nodes"]]
     assert [name for name, _ in nodes] == [
         "NORMALIZE_TOTAL",
@@ -221,11 +245,13 @@ def test_auto_alternates_devices_and_says_so_at_every_step(store: Path) -> None:
         "FUSED_ELEMENTWISE",
         "SCAN",
     ]
-    fallback = "auto: no gpu found" if gpu is None else "auto: no gpu kernel"
+    fallback = "auto: no gpu found" if found == "cpu" else "auto: no gpu kernel"
     for name, node in nodes:
-        on_gpu = gpu is not None and name in ("NORMALIZE_TOTAL", "FUSED_ELEMENTWISE")
-        if on_gpu:
+        mapped = name in ("NORMALIZE_TOTAL", "FUSED_ELEMENTWISE")
+        if mapped and gpu is not None:
             expected = (gpu, "within 1e-6 of cpu", f"cpu->{gpu}->cpu")
+        elif mapped:
+            expected = ("cpu", kernel_note, None)
         elif name == "SCAN":
             expected = ("cpu", None, None)
         else:
@@ -295,10 +321,8 @@ def _qc(store: Path, device: str) -> _kyto.Atlas:
 def test_qc_steps_run_on_a_gpu_with_the_cpus_bits(store: Path) -> None:
     explained = _qc(store, "auto").explain(format="json")
     found = explained["optimized"]["device"]["found"]
-    gpu = found.split(", ")[1] if found != "cpu" else None
-    expected = (
-        ("cpu", "auto: no gpu found") if gpu is None else (gpu, "within 1e-6 of cpu")
-    )
+    gpu, note = _auto_gpu(found)
+    expected = (gpu or "cpu", note)
     nodes = {node["name"]: node for node in explained["optimized"]["nodes"]}
     for name in ("WITH_CELLS", "FILTER_CELLS"):
         assert (nodes[name]["device"], nodes[name]["device_note"]) == expected, name

@@ -523,12 +523,22 @@ fn provenance_records_the_gpu_steps_of_an_auto_sink() {
     }
     // The same bytes on any thread count (R11); the files are checked in sink_threads.
     assert_eq!(written[0], written[1]);
-    // auto takes the first GPU found with a kernel: CUDA before wgpu.
-    let gpu = gpus[0].device().name();
+    // auto takes the first GPU found with a kernel: CUDA before wgpu; on Metal it keeps
+    // the maps on the CPU and says why (task 12.7: measured slower than the CPU).
+    let gpu = gpus[0].device();
+    let (device, on_gpu) = if gpu.auto_picks("log1p") {
+        let note = serde_json::json!({"device": gpu.name(), "device_note": "within 1e-6 of cpu"});
+        (gpu.name(), note)
+    } else {
+        let note = format!("auto: cpu faster than {}", gpu.name());
+        (
+            "cpu",
+            serde_json::json!({"device": "cpu", "device_note": note}),
+        )
+    };
     let provenance = &written[0];
-    assert_eq!(provenance["device"], gpu);
+    assert_eq!(provenance["device"], device);
     let cpu = serde_json::json!({"device": "cpu", "device_note": null});
-    let on_gpu = serde_json::json!({"device": gpu, "device_note": "within 1e-6 of cpu"});
     assert_eq!(
         provenance["devices"],
         serde_json::json!({
@@ -537,7 +547,11 @@ fn provenance_records_the_gpu_steps_of_an_auto_sink() {
             "nodes": {"n0": cpu, "n1": on_gpu, "n2": on_gpu, "n4": cpu},
         })
     );
-    eprintln!("{gpu}: provenance devices {}", provenance["devices"]);
+    eprintln!(
+        "{}: provenance devices {}",
+        gpu.name(),
+        provenance["devices"]
+    );
 }
 
 /// The four QC metrics (the gene-set ones over any gene set: [`CellQc::new`] takes it).

@@ -27,9 +27,9 @@
 //!
 //! ```text
 //! optimized plan
-//!   device auto (found: cpu, metal)
+//!   device metal (found: cpu, metal)
 //!   output #1 reads [...]
-//!   #2 LOG1P "norm" -> "log1p" <- #1 (node 2) [device=cpu (auto: no gpu kernel) passes=1 blocks=4096 cells]
+//!   #2 LOG1P "norm" -> "log1p" <- #1 (node 2) [device=metal (within 1e-6 of cpu) moves=cpu->metal->cpu passes=1 blocks=4096 cells]
 //!   #1 NORMALIZE_TOTAL ... <- #0 (node 1) [device=metal (within 1e-6 of cpu) moves=cpu->metal->cpu passes=1 blocks=4096 cells]
 //! ```
 //!
@@ -122,8 +122,9 @@ pub struct OptimizedEntry {
     /// The device it runs on (`cpu`, `cuda`, `metal`, `vulkan`, `dx12`), or the device
     /// asked for when it cannot run there (task 9.1).
     pub device: &'static str,
-    /// Why it does not run where the plan asked (`auto: no gpu kernel`), or cannot
-    /// (`no kernel: KY-E501 when run`); `None` when it runs as asked.
+    /// Why it does not run where the plan asked (`auto: no gpu kernel`, `auto: cpu faster
+    /// than metal`), or cannot (`no kernel: KY-E501 when run`); `None` when it runs as
+    /// asked.
     pub device_note: Option<&'static str>,
     /// The route of each block between the host and the GPU it runs on
     /// (`cpu->metal->cpu`, task 9.6; each map of a fused pass makes this round

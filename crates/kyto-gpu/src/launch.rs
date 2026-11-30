@@ -2,9 +2,10 @@
 //!
 //! Does: open a device's CubeCL client ([`DeviceKernels::open`]), copy a block's row
 //! pointer and values to the device, launch one kernel, and copy its output back
-//! (one round trip per call; keeping blocks on the device between steps is
-//! milestone M6's). Each method gives what the CPU kernel of the same name in
-//! kyto-exec gives, within 1e-6 relative (`kernels.rs` says where the bits differ).
+//! (one round trip per call; task 12.7 weighed keeping blocks on the device between
+//! steps and left it: on unified memory the CPU's maps cost less than a GPU call).
+//! Each method gives what the CPU kernel of the same name in kyto-exec gives, within
+//! 1e-6 relative (`kernels.rs` says where the bits differ).
 //! Does not: choose devices (kyto-plan's `device_placement.rs`) or decide which steps
 //! call it (kyto-exec's `elementwise.rs`).
 //!

@@ -1283,9 +1283,13 @@ class Atlas:
         1. Steps that only move or select data (``scan``, sinks, ``select_genes``,
            ``take_cells``, filters and columns on metadata alone) run on the CPU.
         2. ``"cpu"``: every step on the CPU.
-        3. ``"auto"``: each step on the first GPU found that has a kernel for it, CUDA
-           first, then Metal, Vulkan or DX12 (wgpu); otherwise on the CPU, and
-           ``explain()`` says why (``auto: no gpu found``, ``auto: no gpu kernel``).
+        3. ``"auto"``: each step on the first GPU found with a kernel for it that is
+           not measured slower than the CPU, CUDA first, then Metal, Vulkan or DX12
+           (wgpu); otherwise on the CPU, and
+           ``explain()`` says why (``auto: no gpu found``, ``auto: no gpu kernel``,
+           ``auto: cpu faster than metal``). On an Apple GPU ``"auto"`` runs every step
+           on the CPU: each Metal kernel was measured slower than kyto's CPU (task 12.7),
+           so ``"auto"`` there gives the CPU's results; ask for ``"metal"`` to run them.
         4. ``"cuda"``, ``"metal"`` or ``"wgpu"`` (any of Metal, Vulkan, DX12): every
            other step on that GPU. Running the plan raises, before anything is read, if
            the GPU was not found (``KY-E504``) or has no kernel for a step

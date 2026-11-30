@@ -297,6 +297,7 @@ impl PhysicalPlan {
                 options.devices,
                 &operations(node),
                 Device::has_kernel,
+                Device::auto_picks,
             );
             executions.push(execution(node, options, cells, placement));
         }

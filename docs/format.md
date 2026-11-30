@@ -468,7 +468,7 @@ How the store was made (task 8.5; 4.3 defines the plan JSON). v0 keys:
   "source": {"kind": "h5ad", "path": "pbmc3k.h5ad", "sha256": "..."},
   "seeds": {"n7": 0},
   "device": "metal",
-  "devices": {"requested": "auto", "found": "cpu, metal", "nodes": {"n0": {"device": "cpu", "device_note": null}, "n1": {"device": "metal", "device_note": "within 1e-6 of cpu"}, "n3": {"device": "cpu", "device_note": null}}},
+  "devices": {"requested": "metal", "found": "cpu, metal", "nodes": {"n0": {"device": "cpu", "device_note": null}, "n1": {"device": "metal", "device_note": "within 1e-6 of cpu"}, "n3": {"device": "cpu", "device_note": null}}},
   "run": {"started_at": "2026-11-07T10:00:00Z", "finished_at": "2026-11-07T10:00:05Z", "timings": {"n7": 1.25}}
 }
 ```

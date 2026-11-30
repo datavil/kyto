@@ -16,6 +16,14 @@
   keyed by plan method). 9.2 registered `normalize_total` and `log1p` and dispatches
   them in `Pipeline::new` (`GpuKernels::for_node`; any other GPU node is still `KY-E501`):
   a new kernel needs both the name and the dispatch (memory `gpu_kernels_cubecl.md`).
+- **`auto` is not "has a kernel"** (task 12.7): rule 3 also asks `Device::auto_picks`
+  (`kyto-gpu/src/backend.rs`). On Metal it picks nothing (`METAL_AUTO_KERNELS` is
+  empty: every Metal kernel measured slower than kyto's CPU on 1 and 10 threads), so
+  `auto` on a Mac runs on the CPU with the CPU's bits and says `cpu (auto: cpu faster
+  than metal)` (`Placement::CpuFaster`); `on(device="metal")` still runs every kernel.
+  Tests that need `auto` to land on a GPU inject Vulkan or CUDA, not Metal. Never make
+  `auto` depend on the thread count or data size: GPU results are close, not equal
+  (R11).
 - A step placed on a GPU shows `(within 1e-6 of cpu)` in `explain()` (`GPU_NOTE`).
 - Rule 6 (task 9.10): a `with_cells` or cell filter is placed **whole**, by its leaves:
   its operations are each QC leaf's metric name (`total_counts`, ...; in the kernel

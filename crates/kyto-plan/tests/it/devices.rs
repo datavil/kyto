@@ -39,6 +39,11 @@ const NO_GPU: Devices = Devices::CPU_ONLY;
 const MAC: Devices = Devices::new(false, Some(WgpuBackend::Metal));
 const CUDA: Devices = Devices::new(true, None);
 const BOTH: Devices = Devices::new(true, Some(WgpuBackend::Vulkan));
+const VULKAN: Devices = Devices::new(false, Some(WgpuBackend::Vulkan));
+
+/// What `auto` shows for a step with a Metal kernel: task 12.7 measured every Metal
+/// kernel slower than the CPU, so `auto` keeps them on the CPU (`Device::auto_picks`).
+const METAL_SLOWER: &str = "cpu (auto: cpu faster than metal)";
 
 /// A metadata filter (a host step), a fused `normalize_total` + `log1p` pass and `scale`
 /// (compute steps), then `on(device=request)`.
@@ -100,9 +105,10 @@ fn every_node_names_its_device_with_and_without_a_gpu() {
             "cpu (auto: no gpu found)",
             "cpu (auto: no gpu found)",
         ),
+        (MAC, METAL_SLOWER, "cpu (auto: no gpu kernel)"),
         (
-            MAC,
-            "metal (within 1e-6 of cpu) moves=cpu->metal->cpu",
+            VULKAN,
+            "vulkan (within 1e-6 of cpu) moves=cpu->vulkan->cpu",
             "cpu (auto: no gpu kernel)",
         ),
         (
@@ -356,7 +362,7 @@ fn alternating(request: DeviceRequest) -> Arc<Plan> {
 fn auto_moves_blocks_between_devices_and_says_so_at_each_step() {
     let gpu = |name: &str| format!("{name} (within 1e-6 of cpu) moves=cpu->{name}->cpu");
     for (devices, on_gpu, on_cpu) in [
-        (MAC, gpu("metal"), "cpu (auto: no gpu kernel)"),
+        (VULKAN, gpu("vulkan"), "cpu (auto: no gpu kernel)"),
         (CUDA, gpu("cuda"), "cpu (auto: no gpu kernel)"),
         (BOTH, gpu("cuda"), "cpu (auto: no gpu kernel)"),
     ] {
@@ -411,6 +417,29 @@ fn auto_moves_blocks_between_devices_and_says_so_at_each_step() {
             "{devices}"
         );
     }
+    // Metal (task 12.7): every compute step on the CPU, each saying why, nothing moves.
+    let nodes = devices_per_node(&alternating(DeviceRequest::Auto), MAC);
+    let shown: Vec<(&str, &str)> = nodes
+        .iter()
+        .map(|(name, device)| (name.as_str(), device.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("SCALE", "cpu (auto: no gpu kernel)"),
+            ("NORMALIZE_TOTAL", METAL_SLOWER),
+            ("FILTER_CELLS", "cpu (auto: no gpu kernel)"),
+            ("FUSED_ELEMENTWISE", METAL_SLOWER),
+            ("SCAN", "cpu"),
+        ]
+    );
+    let physical_mac = physical(&alternating(DeviceRequest::Auto), MAC);
+    assert!(
+        physical_mac
+            .executions()
+            .iter()
+            .all(|execution| execution.device() == Some(Device::Cpu))
+    );
     // No GPU: every compute step on the CPU, said so, and nothing moves.
     let nodes = devices_per_node(&alternating(DeviceRequest::Auto), NO_GPU);
     for (name, device) in &nodes {
@@ -502,7 +531,8 @@ fn qc_steps(request: DeviceRequest) -> Arc<Plan> {
 fn qc_steps_are_placed_by_their_leaves() {
     let gpu = |name: &str| format!("{name} (within 1e-6 of cpu) moves=cpu->{name}->cpu");
     for (devices, on_gpu) in [
-        (MAC, gpu("metal")),
+        (MAC, METAL_SLOWER.to_owned()),
+        (VULKAN, gpu("vulkan")),
         (CUDA, gpu("cuda")),
         (BOTH, gpu("cuda")),
     ] {

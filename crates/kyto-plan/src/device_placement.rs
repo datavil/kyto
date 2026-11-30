@@ -12,8 +12,10 @@
 //! 2. **`device="cpu"`** (and a plan without `on`): every step on the CPU.
 //! 3. **`device="auto"`**: each step on the first GPU found, in the order CUDA, then the
 //!    wgpu adapter (Metal, Vulkan, DX12), that has a kernel for it (a fused pass: for all
-//!    of its maps); otherwise on the CPU, and `explain` says so: `cpu (auto: no gpu
-//!    found)` or `cpu (auto: no gpu kernel)`. Never silent.
+//!    of its maps) and that `auto` picks for it (`kyto_gpu::Device::auto_picks`: on
+//!    Metal no kernel, all measured slower than the CPU in task 12.7; elsewhere every
+//!    kernel); otherwise on the CPU, and `explain` says so: `cpu (auto: no gpu found)`,
+//!    `cpu (auto: no gpu kernel)` or `cpu (auto: cpu faster than metal)`. Never silent.
 //! 4. **`device="cuda"`, `"metal"` or `"wgpu"`** (any wgpu adapter): every step that is
 //!    not a host step on that device. If the machine (or the build) has no such device,
 //!    the step shows `(not found)` and the run raises `KY-E504`; if the device has no
@@ -47,10 +49,13 @@
 //!    cpu` for exact `neighbors`. A `neighbors` step with `search="approximate"` has
 //!    the operation `neighbors(search=approximate)`, which no GPU has a kernel for.
 //!
-//! The data size plays no part, so the same plan, request and devices always give the
-//! same placement.
+//! The data size and the thread count play no part, so the same plan, request and
+//! devices always give the same placement (R11: a GPU result is close to the CPU's,
+//! not equal, so `auto` must not switch devices with the threads).
 //! Does not: find the devices (`kyto_gpu::probe`), or move the data (the executor:
-//! `kyto-exec`'s GPU maps); keeping blocks on a GPU between steps is M6's (12.2).
+//! `kyto-exec`'s GPU maps). Keeping blocks on a GPU between steps was weighed in task
+//! 12.7 and not done: on Apple's unified memory the CPU's maps cost less than any GPU
+//! call (`performance.md`, "The Metal paths").
 
 use std::fmt;
 
@@ -170,6 +175,12 @@ pub enum Placement {
         /// Whether the machine has a GPU (without a kernel for this step).
         gpu_found: bool,
     },
+    /// On the CPU because `auto` found a GPU with kernels for it that are measured
+    /// slower than the CPU (rule 3; task 12.7: every Metal kernel).
+    CpuFaster {
+        /// The GPU that has the kernels.
+        gpu: Device,
+    },
     /// The device asked for has no kernel for `operation`: the run raises `KY-E501`.
     NoKernel {
         /// The device asked for.
@@ -186,7 +197,7 @@ impl Placement {
     pub fn device(self) -> Option<Device> {
         match self {
             Self::On(device, _) => Some(device),
-            Self::Fallback { .. } => Some(Device::Cpu),
+            Self::Fallback { .. } | Self::CpuFaster { .. } => Some(Device::Cpu),
             Self::NoKernel { .. } | Self::NotFound(_) => None,
         }
     }
@@ -195,7 +206,7 @@ impl Placement {
     pub fn name(self) -> &'static str {
         match self {
             Self::On(device, _) | Self::NoKernel { device, .. } => device.name(),
-            Self::Fallback { .. } => Device::Cpu.name(),
+            Self::Fallback { .. } | Self::CpuFaster { .. } => Device::Cpu.name(),
             Self::NotFound(request) => request.name(),
         }
     }
@@ -209,6 +220,13 @@ impl Placement {
             Self::On(..) => None,
             Self::Fallback { gpu_found: false } => Some("auto: no gpu found"),
             Self::Fallback { gpu_found: true } => Some("auto: no gpu kernel"),
+            Self::CpuFaster { gpu } => Some(match gpu {
+                Device::Wgpu(WgpuBackend::Metal) => "auto: cpu faster than metal",
+                Device::Wgpu(WgpuBackend::Vulkan) => "auto: cpu faster than vulkan",
+                Device::Wgpu(WgpuBackend::Dx12) => "auto: cpu faster than dx12",
+                Device::Cuda => "auto: cpu faster than cuda",
+                Device::Cpu => "auto: cpu",
+            }),
             Self::NoKernel { .. } => Some("no kernel: KY-E501 when run"),
             Self::NotFound(_) => Some("not found: KY-E504 when run"),
         }
@@ -220,16 +238,18 @@ impl Placement {
     pub fn moves(self) -> Option<BlockMoves> {
         match self {
             Self::On(device, _) if device.is_gpu() => Some(BlockMoves { device }),
-            Self::On(..) | Self::Fallback { .. } | Self::NoKernel { .. } | Self::NotFound(_) => {
-                None
-            }
+            Self::On(..)
+            | Self::Fallback { .. }
+            | Self::CpuFaster { .. }
+            | Self::NoKernel { .. }
+            | Self::NotFound(_) => None,
         }
     }
 
     /// The error a run of this node raises, if it cannot run as asked.
     pub fn error(self, devices: Devices) -> Option<KytoError> {
         match self {
-            Self::On(..) | Self::Fallback { .. } => None,
+            Self::On(..) | Self::Fallback { .. } | Self::CpuFaster { .. } => None,
             Self::NoKernel { device, operation } => Some(KytoError::MissingKernel {
                 operation: operation.to_owned(),
                 device: device.name().to_owned(),
@@ -274,12 +294,14 @@ impl fmt::Display for Placement {
 
 /// The placement of a step doing `operations` (empty for a host step) when `request`
 /// is asked for on a machine with `devices`, where `has_kernel` says which device has
-/// a kernel for which operation (the module's rules).
+/// a kernel for which operation and `auto_picks` which of those `auto` uses (the
+/// module's rules; `kyto_gpu::Device::has_kernel` and `Device::auto_picks`).
 pub fn place(
     request: DeviceRequest,
     devices: Devices,
     operations: &[&'static str],
     has_kernel: impl Fn(Device, &str) -> bool,
+    auto_picks: impl Fn(Device, &str) -> bool,
 ) -> Placement {
     let runs_on = |device: Device| {
         operations
@@ -300,12 +322,22 @@ pub fn place(
     }
     match request {
         DeviceRequest::Cpu => on(Device::Cpu),
-        DeviceRequest::Auto => devices.gpus().find(|&gpu| runs_on(gpu)).map_or(
-            Placement::Fallback {
-                gpu_found: devices.gpus().next().is_some(),
-            },
-            on,
-        ),
+        DeviceRequest::Auto => {
+            let picked = |device: Device| {
+                operations
+                    .iter()
+                    .all(|&operation| auto_picks(device, operation))
+            };
+            match devices.gpus().find(|&gpu| runs_on(gpu) && picked(gpu)) {
+                Some(gpu) => on(gpu),
+                None => match devices.gpus().find(|&gpu| runs_on(gpu)) {
+                    Some(gpu) => Placement::CpuFaster { gpu },
+                    None => Placement::Fallback {
+                        gpu_found: devices.gpus().next().is_some(),
+                    },
+                },
+            }
+        }
         DeviceRequest::Cuda | DeviceRequest::Wgpu | DeviceRequest::Metal => {
             match request.named_gpu(devices) {
                 None => Placement::NotFound(request),
@@ -431,9 +463,9 @@ mod tests {
             DeviceRequest::Auto,
             DeviceRequest::Metal,
         ] {
-            assert_eq!(place(request, NONE, &[], table), CPU);
+            assert_eq!(place(request, NONE, &[], table, table), CPU);
         }
-        let cpu = place(DeviceRequest::Cpu, BOTH, &["log1p"], table);
+        let cpu = place(DeviceRequest::Cpu, BOTH, &["log1p"], table, table);
         assert_eq!(cpu, CPU);
         assert_eq!(cpu.to_string(), "cpu");
     }
@@ -441,7 +473,7 @@ mod tests {
     #[test]
     fn auto_prefers_cuda_then_wgpu_then_falls_back_out_loud() {
         let auto = |devices, operations: &[&'static str]| {
-            place(DeviceRequest::Auto, devices, operations, table)
+            place(DeviceRequest::Auto, devices, operations, table, table)
         };
         assert_eq!(
             auto(BOTH, &["pca"]),
@@ -468,30 +500,58 @@ mod tests {
         // The real table: the per-cell maps (9.2), PCA and exact neighbours (9.8) run on
         // the GPU, each with its note; approximate neighbours and scale do not.
         let real = |operations: &[&'static str]| {
-            place(DeviceRequest::Auto, MAC, operations, Device::has_kernel)
+            place(
+                DeviceRequest::Auto,
+                MAC,
+                operations,
+                Device::has_kernel,
+                Device::auto_picks,
+            )
         };
-        assert_eq!(
-            real(&["normalize_total", "log1p"]),
-            Placement::On(METAL, Agreement::Close)
-        );
-        assert_eq!(real(&["pca"]).to_string(), "metal (within 1e-3 of cpu)");
-        assert_eq!(real(&["neighbors"]).to_string(), "metal (equal to cpu)");
+        // Task 12.7: every Metal kernel is slower than the CPU, so `auto` keeps them
+        // all on the CPU and says why; a step without a kernel says that instead.
+        let faster = Placement::CpuFaster { gpu: METAL };
+        for operations in [&["normalize_total", "log1p"][..], &["pca"], &["neighbors"]] {
+            assert_eq!(real(operations), faster, "{operations:?}");
+        }
+        assert_eq!(faster.to_string(), "cpu (auto: cpu faster than metal)");
+        assert_eq!(faster.device(), Some(Device::Cpu));
+        assert_eq!((faster.moves(), faster.error(MAC).is_none()), (None, true));
         for operation in [APPROXIMATE_NEIGHBORS, "scale"] {
             assert_eq!(real(&[operation]), Placement::Fallback { gpu_found: true });
         }
+        // Where `auto` picks the kernels (CUDA, Vulkan), the GPU runs them.
+        let vulkan = Devices::new(false, Some(WgpuBackend::Vulkan));
+        let on_vulkan = place(
+            DeviceRequest::Auto,
+            vulkan,
+            &["pca"],
+            Device::has_kernel,
+            Device::auto_picks,
+        );
+        assert_eq!(on_vulkan.to_string(), "vulkan (within 1e-3 of cpu)");
+        // A named Metal device still runs every kernel.
+        let named = place(
+            DeviceRequest::Metal,
+            MAC,
+            &["pca"],
+            Device::has_kernel,
+            Device::auto_picks,
+        );
+        assert_eq!(named, Placement::On(METAL, Agreement::PcaTolerance));
     }
 
     #[test]
     fn an_explicit_device_is_used_or_refused() {
         assert_eq!(
-            place(DeviceRequest::Cuda, BOTH, &["pca"], table),
+            place(DeviceRequest::Cuda, BOTH, &["pca"], table, table),
             Placement::On(Device::Cuda, Agreement::PcaTolerance)
         );
         assert_eq!(
-            place(DeviceRequest::Wgpu, BOTH, &["log1p"], table),
+            place(DeviceRequest::Wgpu, BOTH, &["log1p"], table, table),
             Placement::On(Device::Wgpu(WgpuBackend::Vulkan), Agreement::Close)
         );
-        let missing = place(DeviceRequest::Metal, MAC, &["pca"], table);
+        let missing = place(DeviceRequest::Metal, MAC, &["pca"], table, table);
         assert_eq!(
             missing,
             Placement::NoKernel {
@@ -504,7 +564,7 @@ mod tests {
         let error = missing.error(MAC).map(|error| error.code());
         assert_eq!(error, Some("KY-E501"));
         // Metal is not Vulkan: `metal` on a Linux GPU is not found.
-        let absent = place(DeviceRequest::Metal, BOTH, &["log1p"], table);
+        let absent = place(DeviceRequest::Metal, BOTH, &["log1p"], table, table);
         assert_eq!(absent, Placement::NotFound(DeviceRequest::Metal));
         assert_eq!(absent.to_string(), "metal (not found: KY-E504 when run)");
         let error = absent.error(BOTH).map(|error| error.to_string());
@@ -513,19 +573,19 @@ mod tests {
             "the error lists what was found"
         );
         assert_eq!(
-            place(DeviceRequest::Cuda, NONE, &["pca"], table).name(),
+            place(DeviceRequest::Cuda, NONE, &["pca"], table, table).name(),
             "cuda"
         );
     }
 
     #[test]
     fn only_a_step_on_a_gpu_moves_its_blocks() {
-        let on_metal = place(DeviceRequest::Auto, MAC, &["log1p"], table);
+        let on_metal = place(DeviceRequest::Auto, MAC, &["log1p"], table, table);
         assert_eq!(
             on_metal.moves().map(|moves| moves.to_string()),
             Some("cpu->metal->cpu".to_owned())
         );
-        let on_cuda = place(DeviceRequest::Cuda, BOTH, &["pca"], table);
+        let on_cuda = place(DeviceRequest::Cuda, BOTH, &["pca"], table, table);
         assert_eq!(
             on_cuda.moves(),
             Some(BlockMoves {
@@ -533,12 +593,12 @@ mod tests {
             })
         );
         for placement in [
-            place(DeviceRequest::Cpu, BOTH, &["log1p"], table),
-            place(DeviceRequest::Auto, MAC, &[], table),
-            place(DeviceRequest::Auto, MAC, &["pca"], table),
-            place(DeviceRequest::Auto, NONE, &["log1p"], table),
-            place(DeviceRequest::Metal, MAC, &["pca"], table),
-            place(DeviceRequest::Cuda, MAC, &["log1p"], table),
+            place(DeviceRequest::Cpu, BOTH, &["log1p"], table, table),
+            place(DeviceRequest::Auto, MAC, &[], table, table),
+            place(DeviceRequest::Auto, MAC, &["pca"], table, table),
+            place(DeviceRequest::Auto, NONE, &["log1p"], table, table),
+            place(DeviceRequest::Metal, MAC, &["pca"], table, table),
+            place(DeviceRequest::Cuda, MAC, &["log1p"], table, table),
         ] {
             assert_eq!(placement.moves(), None, "{placement}");
         }

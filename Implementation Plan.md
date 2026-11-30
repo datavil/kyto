@@ -172,7 +172,7 @@ M4 can start 9.1 and 9.2 right after M2, but 9.3 and 9.4 wait for CPU PCA and ne
 | M3 Full analysis | 2.9, 5.12–5.15, 6.4–6.10, 6.12, 6.16–6.17, 7.8, 8.4–8.7, 10.7 |
 | M4 GPU backend | 9.1–9.2, 9.5–9.6, 9.8–9.10 |
 | M5 1.0 release | 2.7–2.8, 6.11, 10.5–10.6 |
-| M6 Optimization | 12.1, 12.4–12.12 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
+| M6 Optimization | 12.1, 12.4–12.13 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
 | Later: other platforms | 9.3, 9.4, 9.7, 9.11 (NVIDIA and GPU CI) |
 
 M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "premature optimization is a curse"). Since the Mac proof of concept is the aim (Nov 27, 2026), the NVIDIA-only and GPU CI tasks moved to "Later: other platforms" and do not hold M6 back, and neither does 10.6's publish to PyPI, which waits for the user. Until then tasks build features and correctness; a task that touches a hot path still records its time and peak memory in `performance.md` (AGENTS.md), but nobody chases speed. Speed tasks found earlier (5.22–5.24, 6.15, 6.18, 10.4) wait for M6 and feed 12.1.
@@ -181,7 +181,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5, 12.6, 12.9, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.9, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -194,10 +194,6 @@ Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identic
 
 Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`). Each one runs in its own session, alone on the machine, and does three things in order: profile its step with `samply` and name the hotspots; write the strategy in `performance.md` (cause, options, expected gain, accuracy risk under the rule above) and stop for the user's approval of it and of a stop condition; then implement, re-measure on the 12.1 benchmark (50k at 1, 4 and 10 threads, and 1M where the step runs there) and record before and after. Numbers below are kyto / scanpy at 50k cells, 10 threads, from Nov 27, 2026. (added Nov 28, 2026, at the user's request)
 
-- [ ] **12.7 The Metal paths.** At 50k, `on(device="auto")` is slower than kyto's CPU on every step except exact neighbours on one thread (normalize + log1p 3.4x, QC 1.8x, PCA 1.7x slower at 10 threads). Likely causes from 9.8: a host round trip per block (9.6 rule 5), a host CSC copy per PCA fold, untiled kernels. Options include keeping blocks on the device and unified memory.
-  - Hotspots (12.1 profile, Nov 28): in the GPU calls, host copies (`memmove`) 33.1%, CubeCL `submit_inner` 30.5% and `submit_blocking` 8.0%, waiting on the GPU (`semaphore_wait_trap`) 16.2%; PCA on Metal adds `pca::gpu::fold` 8.0% and `sparse_transposed_dense` 6.1%. At 1M, exact neighbours on Metal were stopped at 60 minutes (CPU: 1,652 s).
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4, and `auto` never picks a GPU path that is slower than the CPU on the 12.1 benchmark (or the note says why).
 - [ ] **12.8 The sinks.** `sink_h5ad` 0.64 / 0.14 s (4.5x slower at 10 threads), and `sink_zarr` 0.67 / 0.13 s on one thread (5.3x). Carries 5.24, including its rule to first time scanpy writing the same content.
   - Hotspots (12.1 profile, Nov 28): the export uses 0.15 CPU s of its about 0.6 s: `pwrite` 21.6%, re-reading the written store (`LayerReader::read_parts_of` 13.0%, zstd 8.9%), `close` 11.9%; it waits on serial, uncompressed writes more than it computes.
   - Depends: 12.1 (first pass)
@@ -207,3 +203,6 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
   - Carried over from 12.9 (Nov 29, 2026, its option F; the user: "Land, 1 thread to 12.10"): 12.9 missed its 1-thread target (0.103 s against 0.090 s; scanpy 0.079 s) because on one thread the t-test's time is set by reading its layer: per call at 50k, zstd 75 ms, one file open per tile read (`__open`) 20 ms, the tile join (`memmove`) 15 ms, `check_tile_rows` 7 ms, `BlockPick::position` 5 ms; `scan`'s `read_symbols` adds 6 ms. Shared store code, so left here.
   - Depends: 12.1 (first pass)
   - Done when: as 12.4, without losing the 4 and 10 thread times.
+- [ ] **12.13 PCA's held input resident on Metal (possible later task, not scheduled).** 12.7's option C (`performance.md`, "The Metal paths (task 12.7)"): upload PCA's held CSR and its CSC once per run instead of per fold and pass, one launch per leaf, sums kept on the device, tiled kernels. Today each fold builds a host CSC copy and uploads it (at 50k: 65 ms build, 32 ms upload, 34 ms kernel, against about 16 ms for the CPU's whole product). Expected: a clear win on one thread only (2.9 s to perhaps 1.2 s), about even on 10; since `auto` cannot depend on the thread count (R11), it would serve only `device="metal"`. Costs a device copy of the held input on unified memory, about +200 to 400 MB peak RSS at 50k and +1 to 1.5 GB at 200k, against the memory goal. (added Nov 30, 2026, from 12.7; the maestro: "C stays out; note it in the plan as a possible later task")
+  - Depends: 12.7, 12.10 (the store read and CPU preprocessing it shares)
+  - Done when: as 12.4, with `auto` re-measured against the CPU at 50k (1, 4, 10 threads) and 200k (10 threads), and the PCA parity tolerances unchanged.
