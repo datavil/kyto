@@ -24,14 +24,14 @@ use polars::prelude::{
 };
 use zarrs::filesystem::FilesystemStore;
 
-const N_CELLS: u64 = 23;
-const N_GENES: u64 = 7;
-const TILING: Tiling = Tiling {
+pub(crate) const N_CELLS: u64 = 23;
+pub(crate) const N_GENES: u64 = 7;
+pub(crate) const TILING: Tiling = Tiling {
     cell_block_size: 4,
     gene_block_size: 3,
 };
 
-fn enum_column(name: &str, categories: &[&str], values: &[Option<&str>]) -> Column {
+pub(crate) fn enum_column(name: &str, categories: &[&str], values: &[Option<&str>]) -> Column {
     let frozen = FrozenCategories::new(categories.iter().copied()).unwrap();
     Series::new(name.into(), values)
         .strict_cast(&DataType::from_frozen_categories(frozen))
@@ -39,7 +39,7 @@ fn enum_column(name: &str, categories: &[&str], values: &[Option<&str>]) -> Colu
         .into_column()
 }
 
-fn cell_table(extra: Option<Column>) -> DataFrame {
+pub(crate) fn cell_table(extra: Option<Column>) -> DataFrame {
     let rows: Vec<u64> = (0..N_CELLS).collect();
     let ids: Vec<String> = rows.iter().map(|row| format!("cell-{row}")).collect();
     let stage: Vec<Option<&str>> = rows
@@ -110,7 +110,7 @@ fn cell_table(extra: Option<Column>) -> DataFrame {
     DataFrame::new(N_CELLS as usize, columns).unwrap()
 }
 
-fn gene_table() -> DataFrame {
+pub(crate) fn gene_table() -> DataFrame {
     let ids: Vec<String> = (0..N_GENES).map(|gene| format!("ENSG{gene:02}")).collect();
     let symbols: Vec<Option<&str>> = ["CD3E", "CD4", "MS4A1", "CD3E", "LYZ", "NKG7", "GNLY"]
         .into_iter()
@@ -131,7 +131,7 @@ fn gene_table() -> DataFrame {
 }
 
 /// Row `row` of the test matrix: deterministic, some rows empty.
-fn row_entries(row: u64) -> Vec<(u32, u32)> {
+pub(crate) fn row_entries(row: u64) -> Vec<(u32, u32)> {
     (0..N_GENES)
         .filter(|gene| (row * 3 + gene * 5).is_multiple_of(4) && row % 7 != 3)
         .map(|gene| (gene as u32, (row * 10 + gene + 1) as u32))
@@ -140,7 +140,7 @@ fn row_entries(row: u64) -> Vec<(u32, u32)> {
 
 /// Write the test store: `counts` (uint32) and `scaled` (float32), pushed in uneven
 /// batches.
-fn write_store(target: &Path, cells: &DataFrame) {
+pub(crate) fn write_store(target: &Path, cells: &DataFrame) {
     let specs = [
         LayerSpec {
             name: "counts".to_owned(),
@@ -227,7 +227,7 @@ fn schema_columns(store: &Path, key: &str) -> serde_json::Value {
     schema[key].clone()
 }
 
-fn options(x_layer: Option<&str>) -> SinkH5adOptions {
+pub(crate) fn options(x_layer: Option<&str>) -> SinkH5adOptions {
     SinkH5adOptions {
         x_layer: x_layer.map(str::to_owned),
         blocks_in_flight: NonZeroUsize::new(3).unwrap(),

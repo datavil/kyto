@@ -40,7 +40,7 @@ kyto-core = { path = "../kyto-core" }
 # Expressions run on the cell and gene tables through Polars; same version as kyto-core,
 # the features kyto-algo used for the QC gene sets.
 polars = { version = "0.55.2", default-features = false, features = ["lazy", "strings", "dtype-categorical"] }
-# Sinks (task 5.9): an `.h5ad` sink writes a temporary store next to the target first.
+# Sinks (task 5.9): an `.h5ad` too large for int32 positions goes through a temporary store next to the target (task 12.8).
 tempfile = "3.27.0"
 # The small dense steps of the streamed PCA (task 6.5): QR, SVD and the symmetric
 # eigendecomposition of its Krylov basis, on one thread (`Par::Seq`, R11).

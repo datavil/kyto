@@ -12,6 +12,7 @@ mod atlas_schema;
 mod concat;
 mod export_h5ad;
 mod gene_symbols;
+mod h5ad_writer;
 mod import_parity;
 mod layer_format;
 mod members;

@@ -26,10 +26,10 @@ use zarrs::filesystem::FilesystemStore;
 use crate::atomic_file::AtomicFile;
 use crate::cell_block::CellValues;
 use crate::commit_check::{CommitCheck, proceed};
-use crate::embedding_io::{FloatValues, read_embedding};
+use crate::embedding_io::{Embedding, FloatValues, read_embedding};
 use crate::export_h5::H5Out;
 use crate::export_h5ad_table::write_table;
-use crate::graph_io::read_graph;
+use crate::graph_io::{Graph, read_graph};
 use crate::layer_open::ValueDtype;
 use crate::selection::AxisSelection;
 use crate::store_schema::{SchemaLayer, StoreSchema, read_atlas_schema, read_schema};
@@ -220,10 +220,30 @@ fn write_file(
 /// The embeddings as `obsm`/`varm` arrays and the graphs as `obsp` CSR matrices.
 fn write_members(out: &H5Out, store: &Path) -> Result<(), KytoError> {
     let schema = read_atlas_schema(store)?;
+    let embeddings = schema
+        .embeddings
+        .iter()
+        .map(|entry| read_embedding(store, &entry.name))
+        .collect::<Result<Vec<_>, KytoError>>()?;
+    let graphs = schema
+        .graphs
+        .iter()
+        .map(|entry| read_graph(store, &entry.name))
+        .collect::<Result<Vec<_>, KytoError>>()?;
+    write_embeddings_and_graphs(out, &embeddings, &graphs)
+}
+
+/// Write `embeddings` under `obsm`/`varm` (dense `array` 0.2.0, rows x components) and
+/// `graphs` under `obsp` (`csr_matrix` 0.1.0, int32 positions when they fit), creating
+/// the three groups; shared by the export and the streaming writer (task 12.8).
+pub(crate) fn write_embeddings_and_graphs(
+    out: &H5Out,
+    embeddings: &[Embedding],
+    graphs: &[Graph],
+) -> Result<(), KytoError> {
     out.group("obsm", ("dict", "0.1.0"))?;
     out.group("varm", ("dict", "0.1.0"))?;
-    for entry in &schema.embeddings {
-        let embedding = read_embedding(store, &entry.name)?;
+    for embedding in embeddings {
         let group = match embedding.axis {
             Axis::Cells => "obsm",
             Axis::Genes => "varm",
@@ -236,8 +256,7 @@ fn write_members(out: &H5Out, store: &Path) -> Result<(), KytoError> {
         }
     }
     out.group("obsp", ("dict", "0.1.0"))?;
-    for entry in &schema.graphs {
-        let graph = read_graph(store, &entry.name)?;
+    for graph in graphs {
         let member = format!("obsp/{}", graph.name);
         let group = out.group(&member, ("csr_matrix", "0.1.0"))?;
         let n_cells = graph.n_cells();

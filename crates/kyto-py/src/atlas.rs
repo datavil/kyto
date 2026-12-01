@@ -1921,9 +1921,10 @@ impl Atlas {
     ///
     /// The plan's default layer becomes ``X`` (no ``X`` without one) and every other
     /// layer goes under ``layers``, all as CSR; the cell and gene tables with the
-    /// computed columns become ``obs`` and ``var``. The plan is streamed into a
-    /// temporary kyto store next to ``path``, exported, and the store deleted; the
-    /// file is renamed into place when complete, so a failed or cancelled run leaves
+    /// computed columns become ``obs`` and ``var``. The plan is streamed straight into
+    /// a temporary file next to ``path`` (an output whose CSR positions might pass
+    /// int32 goes through a temporary kyto store, exported and deleted); the file is
+    /// renamed into place when complete, so a failed or cancelled run leaves
     /// nothing. The GIL is released while the plan computes; Ctrl-C cancels the run
     /// cleanly.
     ///

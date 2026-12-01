@@ -22,6 +22,8 @@ timing scripts, run by hand.
 | `guard.py [--rss-mb] [--swap-mb] [--timeout] -- COMMAND` | Task 12.1: runs a command under a memory watchdog (macOS swaps instead of failing) and records how far it got: status, sampled peak RSS, swap growth, the last progress lines |
 | `hotspots.py PROFILE.json.gz [--stage NAME=REGEX ...]` | Task 12.1: top self-time functions of a `samply` profile, overall and per stage, weighted by thread CPU time |
 | `interleave.py --arm NAME=COMMAND ... [--repeats 5] [--out runs.json] [--lock PATH] [--max-load-swing 3]` | Fair timing on a busy machine (AGENTS.md, "Timing on a busy machine"): the arms run interleaved round by round under an exclusive lock, each child's wall and CPU time (`wait4`) and peak RSS recorded, with the load and the busiest other process logged per run; prints medians and ratios to the first arm as a Markdown table |
+| `kyto_sink.py STORE OUT --sink zarr\|h5ad\|none [--threads N]` | Task 12.8: kyto's sinks alone on the workflow's output store (`counts` as the default layer); `none` streams the same plan to nowhere, so a sink's cost is its `interleave.py` arm minus `none`'s |
+| `scanpy_write.py SOURCE.h5ad OUT --format h5ad\|zarr\|none [--threads N]` | Task 12.8 (5.24's rule): anndata writing the same content as kyto's sink (read from kyto's `sink_h5ad` of the workflow, untimed): `write_h5ad` uncompressed or `write_zarr` with zstd level 3; `none` reads only |
 | `measure_12_1.sh DATA 50k\|1m\|profile` | Task 12.1: every timed run and profile behind performance.md's 12.1 table, with the load average logged before each |
 
 scanpy, leidenalg and scikit-learn are in the dev environment (`uv sync`, which also

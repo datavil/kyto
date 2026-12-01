@@ -80,11 +80,7 @@ Done (4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7): see [Implementation Plan - Done.md](Im
 
 Goal: any plan runs within a memory limit, uses every core, and gives the same answer on 1 or 64 threads.
 
-Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14, 5.15, 5.16, 5.17, 5.18, 5.19, 5.20, 5.21, 5.22, 5.23): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#5-streaming-cpu-executor-kyto-exec).
-
-- [ ] **5.24 The workflow's write on 1 thread.** In 10.8's workflow, kyto's `sink_zarr` adds 0.70 s on 1 thread to the run, against scanpy's 0.13 s `.h5ad` write (5.4x); on 4 and 10 threads the difference is inside the run-to-run spread. That is not equal work: kyto compresses the `counts` and `log1p` layers and also writes its tables, embeddings and graphs. First time scanpy writing an AnnData with the same content (both layers, `obsm`, `obsp`, the same compression); then cut kyto's write. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.8 (Nov 28, 2026).
-  - Depends: 5.20
-  - Done when: `benchmarks/scanpy_workflow` times scanpy's equal-content write, and kyto's `write` step (`kyto_steps.py --with-write`, or a direct timing of the sink if the difference stays noisy) is at most 1.2x that on 1 thread and no slower on 4; stores byte-identical across thread counts (except `provenance.json`); `performance.md` updated.
+Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14, 5.15, 5.16, 5.17, 5.18, 5.19, 5.20, 5.21, 5.22, 5.23, 5.24): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#5-streaming-cpu-executor-kyto-exec).
 
 ## 6. Algorithms (`kyto-algo`)
 
@@ -175,7 +171,7 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.9, 12.10, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
 
@@ -188,10 +184,6 @@ Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identic
 
 Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`). Each one runs in its own session, alone on the machine, and does three things in order: profile its step with `samply` and name the hotspots; write the strategy in `performance.md` (cause, options, expected gain, accuracy risk under the rule above) and stop for the user's approval of it and of a stop condition; then implement, re-measure on the 12.1 benchmark (50k at 1, 4 and 10 threads, and 1M where the step runs there) and record before and after. Numbers below are kyto / scanpy at 50k cells, 10 threads, from Nov 27, 2026. (added Nov 28, 2026, at the user's request)
 
-- [ ] **12.8 The sinks.** `sink_h5ad` 0.64 / 0.14 s (4.5x slower at 10 threads), and `sink_zarr` 0.67 / 0.13 s on one thread (5.3x). Carries 5.24, including its rule to first time scanpy writing the same content.
-  - Hotspots (12.1 profile, Nov 28): the export uses 0.15 CPU s of its about 0.6 s: `pwrite` 21.6%, re-reading the written store (`LayerReader::read_parts_of` 13.0%, zstd 8.9%), `close` 11.9%; it waits on serial, uncompressed writes more than it computes.
-  - Depends: 12.1 (first pass)
-  - Done when: as 12.4.
 - [ ] **12.13 PCA's held input resident on Metal (possible later task, not scheduled).** 12.7's option C (`performance.md`, "The Metal paths (task 12.7)"): upload PCA's held CSR and its CSC once per run instead of per fold and pass, one launch per leaf, sums kept on the device, tiled kernels. Today each fold builds a host CSC copy and uploads it (at 50k: 65 ms build, 32 ms upload, 34 ms kernel, against about 16 ms for the CPU's whole product). Expected: a clear win on one thread only (2.9 s to perhaps 1.2 s), about even on 10; since `auto` cannot depend on the thread count (R11), it would serve only `device="metal"`. Costs a device copy of the held input on unified memory, about +200 to 400 MB peak RSS at 50k and +1 to 1.5 GB at 200k, against the memory goal. (added Nov 30, 2026, from 12.7; the maestro: "C stays out; note it in the plan as a possible later task")
   - Depends: 12.7, 12.10 (the store read and CPU preprocessing it shares)
   - Done when: as 12.4, with `auto` re-measured against the CPU at 50k (1, 4, 10 threads) and 200k (10 threads), and the PCA parity tolerances unchanged.

@@ -182,3 +182,69 @@ def test_bare_pipeline_is_the_explicit_one(pbmc3k: Path, tmp_path: Path) -> None
     explicit.sink_zarr(first, threads=ALL_THREADS)
     bare.sink_zarr(second, threads=ALL_THREADS)
     assert _kyto_checksums(first) == _kyto_checksums(second)
+
+
+def _h5_content(path: Path) -> dict[str, tuple[str, Any]]:
+    """Every object of an HDF5 file by path: its attributes, and a dataset's dtype,
+    shape and values (as bytes, so ``NaN`` compares equal to itself)."""
+    import numpy as np
+    import numpy.typing as npt
+
+    content: dict[str, tuple[str, Any]] = {}
+
+    def attributes(item: Any) -> dict[str, Any]:
+        return {key: np.asarray(item.attrs[key]).tolist() for key in item.attrs}
+
+    def record(name: str, item: Any) -> None:
+        if isinstance(item, h5py.Dataset):
+            values: npt.NDArray[Any] = np.asarray(cast(Any, item)[()])
+            data = values.tolist() if values.dtype.kind == "O" else values.tobytes()
+            content[name] = (
+                "dataset",
+                (attributes(item), str(values.dtype), values.shape, data),
+            )
+        else:
+            content[name] = ("group", attributes(item))
+
+    with h5py.File(path, "r") as file:
+        record("/", file)
+        file.visititems(record)  # pyright: ignore[reportUnknownMemberType]
+    return content
+
+
+def test_h5ad_streamed_equals_the_export_of_its_store(
+    pbmc3k: Path, tmp_path: Path
+) -> None:
+    """Task 12.8: ``sink_h5ad`` writes the ``.h5ad`` from the stream (no temporary
+    store). Every object, attribute and value equals what 2.7's export gives for the
+    store ``sink_zarr`` writes, and anndata and scanpy read it back the same."""
+    anndata = pytest.importorskip("anndata")
+    pipeline = _pipeline(pbmc3k)
+    store, exported = tmp_path / "out.kyto", tmp_path / "exported.h5ad"
+    streamed = tmp_path / "streamed.h5ad"
+    pipeline.sink_zarr(store, threads=ALL_THREADS)
+    _kyto.sink_h5ad(store, exported, x_layer="counts", overwrite=False)
+    pipeline.sink_h5ad(streamed, threads=ALL_THREADS)
+    expected, actual = _h5_content(exported), _h5_content(streamed)
+    assert expected.keys() == actual.keys()
+    assert {
+        "/X/data",
+        "/layers/log1p/indptr",
+        "/obsm/X_umap",
+        "/obsp/distances/data",
+    } <= {"/" + name for name in actual}
+    for name, value in expected.items():
+        assert actual[name] == value, name
+
+    def read(path: Path) -> Any:
+        return anndata.read_h5ad(path)
+
+    sc = pytest.importorskip("scanpy")
+    for reader in (read, sc.read_h5ad):
+        old, new = reader(exported), reader(streamed)
+        assert (old.X != new.X).nnz == 0 and old.X.dtype == new.X.dtype
+        assert old.layers.keys() == new.layers.keys()
+        for layer in old.layers:
+            assert (old.layers[layer] != new.layers[layer]).nnz == 0
+        assert old.obs.equals(new.obs) and old.var.equals(new.var)
+        assert old.obsm.keys() == new.obsm.keys() and old.obsp.keys() == new.obsp.keys()

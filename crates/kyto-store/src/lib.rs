@@ -32,6 +32,7 @@ mod export_h5;
 mod export_h5ad;
 mod export_h5ad_table;
 mod graph_io;
+mod h5ad_writer;
 mod import_10x;
 mod import_convert;
 mod import_h5;
@@ -74,6 +75,7 @@ pub use export_h5ad::{
     DEFAULT_EXPORT_BLOCKS_IN_FLIGHT, SinkH5adOptions, sink_h5ad, sink_h5ad_checked,
 };
 pub use graph_io::{Graph, read_graph};
+pub use h5ad_writer::{H5AD_CHUNK_ENTRIES, H5adWriter};
 pub use import_convert::{ConvertOptions, DEFAULT_IMPORT_BUDGET_BYTES, convert};
 pub use import_ids::OnDuplicateIds;
 pub use layer_io::{read_layer, write_layer};

@@ -2518,6 +2518,178 @@ scanpy's 3.5 GB). At 200k it reaches 2.7 to 4.4 GB: the held store is 2.3 GB.
 hold it. A run that must stay small passes `memory_limit`, which drops the held store
 first.
 
+## The sinks (task 12.8, with 5.24)
+
+### Equal work first (5.24's rule, Dec 1, 2026)
+
+12.1's `write` rows compared kyto's whole output with scanpy writing `X` alone. kyto's sink
+of the 10.8 workflow writes three layers (`counts` as `X`, `normalized`, `log1p`; 49,888
+cells x 2,000 HVGs, 8.74M entries each), `X_pca`, its loadings, `X_umap`, both neighbour
+graphs and the tables. `scanpy_write.py` now times anndata writing exactly that: it reads
+kyto's `sink_h5ad` of the workflow into memory (not timed) and writes it with `write_h5ad`
+(uncompressed, as `sink_h5ad`) or `write_zarr` with zstd level 3 on every array (kyto's
+codec and level; anndata 0.13 shards zarr v3 arrays as kyto does: 68 MB against kyto's 70
+MB). `kyto_sink.py` runs kyto's sinks on the workflow's output store
+(`scan(...).with_default_layer("counts")`), so a sink's own cost is its arm minus the same
+plan streamed to nowhere (`--sink none`); scanpy's is its arm minus the read alone
+(`--format none`). `interleave.py`, 7 rounds, all six arms interleaved, 1-minute load 3.4
+to 4.5 (a game client at about 65% of a core throughout), Apple M4, 50k data of 12.1.
+
+Write cost in seconds (arm median minus its read-only arm; CPU seconds in brackets):
+
+| 50k | kyto `sink_zarr` | anndata `write_zarr` (zstd 3) | kyto `sink_h5ad` | anndata `write_h5ad` |
+|---|---|---|---|---|
+| 1 thread | **0.72** (0.73) | 0.81 (0.77) | 1.30 (1.07) | **0.29** (0.08) |
+| 4 threads | **0.37** (0.81) | 0.79 (0.78) | 0.74 (1.21) | **0.29** (0.09) |
+| 10 threads | **0.28** (1.05) | 0.77 (0.78) | 0.69 (1.53) | **0.30** (0.09) |
+
+- **`sink_zarr` already beats equal work**: 0.89x anndata's zarr write on 1 thread, 0.47x on
+  4 and 0.37x on 10 (anndata's zarr write does not get faster with threads). 12.1's 5.3x on 1
+  thread compared three compressed layers with one uncompressed `X`.
+- **`sink_h5ad` is the real gap**: 4.4x anndata's `write_h5ad` on 1 thread, 2.5x on 4 and
+  2.3x on 10.
+
+### Profile (phase 1, Dec 1, 2026)
+
+`samply` of 6 sinks in one process on 1 thread (`kyto-12-8/scratch/drive.py`), release build
+with line tables. `hotspots.py` weighs samples by CPU time, which hides waiting; the split
+below (`kyto-12-8/scratch/wall.py`) weighs every sample of kyto's threads by its wall-time
+step, blocked or not. Seconds per sink:
+
+| Part (frames on the stack) | `sink_zarr` | `sink_h5ad` | Top leaves |
+|---|---|---|---|
+| Encode the layers' shards (`LayerStream`, `store_shard`) | 0.545 | 0.548 | `ZSTD_compressBlock_doubleFast` 65%, `ZSTD_encodeSequences` 11%, `encode_cell_block` 6% |
+| Embeddings and graphs (`write_embedding`, `write_graph`) | 0.067 | 0.067 | zstd 60% |
+| Tables (`write_table_columns`) | 0.020 | 0.020 | `write` |
+| fsync of the tree (`AtomicDir::commit`, `F_FULLFSYNC`) | 0.017 | 0.026 | `fcntl` |
+| `.h5ad` export: read the temporary store back, write the CSR (`export_h5ad::write_layer`) | - | 0.265 | `ZSTD_decompressSequences` 55%, `memmove` 11%, `check_tile_rows` 6%, `pwrite` 5% |
+| `.h5ad` export: tables, embeddings, graphs | - | 0.049 | zstd decode |
+| `.h5ad` export: closing the HDF5 file | - | 0.249 | `close` (the kernel writing 229 MB back) |
+| The stream itself (in `--sink none` too) | 0.41 | 0.41 | zstd decode of the scanned layers |
+
+### Cause
+
+`sink_h5ad` writes the whole output as a kyto store in a hidden temporary directory
+(compressing all three layers, 0.55 s on 1 thread), fsyncs it, then streams it back
+through the tile reader (decompressing all three, 0.27 s) into the uncompressed `.h5ad`, and
+deletes the store. About 0.9 s of its 1.3 s on 1 thread is compressing and decompressing
+data that never leaves the process. The rest, the `.h5ad`'s own writes and the 0.25 s
+`close`, anndata pays too (its write is 0.08 s CPU in 0.29 s wall). With more threads the
+encode spreads over the pool but the export is serial, so 4 and 10 threads stay at about
+0.7 s.
+
+`sink_zarr`'s cost is the zstd level 3 encode of 26M entries (the codec and level anndata
+uses too); fsync (the 2.5 durability rule) is 2% of it. Its 1-thread time is CPU, and from 4
+threads it is already 2 to 3x faster than anndata's.
+
+How 12.10's held store meets the sinks: the workflow's output stream reads the held counts
+(no decode), and the held store is dropped with the stream. Today the `.h5ad` export runs
+after that (its reads of the temporary store add their own decode); an `.h5ad` written
+from the stream would run while the stream, and so the held store, lives, exactly as
+`sink_zarr` does now. The peak does not grow: the write holds one block per layer, below
+the store writer's shard buffers.
+
+### Options
+
+| | Option | Expected gain (50k) | Accuracy risk |
+|---|---|---|---|
+| A | **`.h5ad` straight from the stream.** A `kyto_store::H5adWriter` beside `StoreWriter` with the same shape (`create`, `push` per block, `add_embedding`, `add_graph`, `finish_checked`): `push` appends each layer's rows to its `X` or `layers/<name>` CSR datasets (`data`, `indices`, `indptr`, int32 as now), `finish` writes `obs`/`var` from the same frames the store would get (2.7's `write_table`), `obsm`/`varm`/`obsp` from memory, closes and renames (`atomic_file`, the same last cancel check). nnz is not known up front, so the datasets are chunked and grown (uncompressed; anndata itself writes chunked datasets, `(17069,)` here), written in whole chunks from a buffer of less than one chunk per array. No temporary store, no encode, no decode. | `sink_h5ad` 1.30 -> about 0.40 s on 1 thread (3.2x), 0.69 -> about 0.30 s on 10 (2.3x): about 1.3x anndata's on 1 thread and par from 4 | None on the content: the same values, dtypes, encodings and attributes; only the HDF5 storage layout (chunked instead of contiguous) differs, which readers do not see. Checked by comparing every dataset and attribute with the current export at 1, 4 and 10 threads. The `.h5ad` becomes cancellable per block, as `sink_zarr` (5.7 Open (2)) |
+| B | Keep the temporary store, but write it cheaply: zstd level 1 and no fsync for the throwaway store, and the export's three layers decoded in parallel | 1.30 -> about 0.9 s on 1 thread, 0.69 -> about 0.45 s on 10 | None on the content; but still twice the I/O, and a second write path to keep |
+| C | `sink_zarr`: plain `fsync` instead of `F_FULLFSYNC` | 0.01 to 0.02 s | Weaker durability on power loss (format.md §10.1); not worth it |
+| D | `sink_zarr`: a lower zstd level, or bigger inner chunks | 10 to 30% of the encode | Not equal work against anndata's zstd 3, and the format's defaults are 10.4's (tile sizes); left to 10.4 |
+
+### Recommendation
+
+**A only.** It removes the whole gap that is kyto's own (the throwaway compress and
+decompress), keeps the content identical, and leaves one `.h5ad` path. B is a smaller
+version of the same win with more code kept. `sink_zarr` needs nothing: under equal work it
+already wins at every thread count; C and D are not worth their risk.
+
+### Proposed stop condition
+
+- **Target:** `sink_h5ad`'s write cost (the arm minus `--sink none`, interleaved with the
+  pre-12.8 build and anndata, at least 5 rounds) at most **1.5x anndata's equal-content
+  `write_h5ad` on 1 thread and at most 1.0x on 4 and 10 threads**. Judged on the ratios
+  (after / before, and kyto / anndata) applied to 12.1's quiet baseline (1.25 / 0.75 / 0.64
+  s at 1 / 4 / 10 threads), stated so in this file. The workflow's `write` row
+  (`kyto_steps.py --only-write --sink h5ad`) re-measured interleaved, before and after.
+- **No regression:** `sink_zarr` within 5% of today at 1, 4 and 10 threads; peak RSS of the
+  workflow's `sink_h5ad` no higher than today's.
+- **Content:** every dataset and attribute of the `.h5ad` equal to the pre-12.8 export of
+  the same plan, at 1, 4 and 10 threads (R11), on 50k and on the existing sink tests;
+  `sink_zarr` stores byte-identical (it is not touched).
+- **Time box:** one working day. If A misses the 1-thread target, report the numbers and
+  stop; B is not added without approval.
+
+### Approval and result (phase 3, Dec 1, 2026)
+
+The maestro approved **A only**, with the stop condition above and three points: the file
+reads back with anndata, scanpy and h5py with every dataset and attribute equal (a test);
+anndata's read of the chunked layout is not notably slower; peak RSS at or below today's.
+
+**What changed.** `kyto_store::H5adWriter` (`h5ad_writer.rs`) takes the sink's blocks
+directly: each layer's `data`, `indices` and `indptr` are uncompressed chunked datasets
+grown as rows arrive (chunks of at most 2^18 values, written whole from a buffer of less
+than one chunk, with HDF5's chunk cache off since it only copied each chunk once more:
+-0.035 s and -55 MB at 10 threads). Rows go in one at a time, each row in every layer in
+turn, so chunks are placed in the file in the same order however the rows were split into
+blocks. A first version that pushed layer by layer gave the same content but other bytes
+at 4 threads (R11), caught by comparing checksums. Zeros are dropped as a store drops
+them. `obs`/`var`, `obsm`/`varm`/`obsp` are written from memory by the same code as 2.7's
+export (`write_table`, `write_embeddings_and_graphs`), and the store writer's block and
+member checks are shared. An output whose CSR positions might not fit int32 (scanned
+cells x output genes above 2^31 - 1, `H5adWriter::fits`) still goes through the temporary
+store and the export, as before: the 1M workflow after HVG (1,000,000 x 2,000 = 2.0e9) still
+fits; a full-gene sink of 200k cells (4e9) does not and is not faster.
+
+**Content.** The 50k workflow's `.h5ad` equals the pre-12.8 export in all 45 objects (every
+attribute, dtype, shape and value) at 1, 4 and 10 threads, with one SHA-256 for all three.
+Tests: `crates/kyto-store/tests/it/h5ad_writer.rs` (the export's content with explicit
+zeros, uneven blocks and chunks of 4 and 5 values; the same bytes for three block splits;
+coded errors and nothing left behind) and `tests/test_reproducibility.py::
+test_h5ad_streamed_equals_the_export_of_its_store` (pbmc3k's reference pipeline: every
+h5py object equal to the export of its `sink_zarr` store; `anndata.read_h5ad` and
+`scanpy.read_h5ad` give equal `X`, layers, `obs`, `var`, `obsm`, `obsp`). The bug hunter
+compared the two paths on 11 more plans (no cells kept, empty layers, no default layer,
+every column encoding, `aggregate`, `inf` and underflow values): all identical.
+
+**Timing** (`interleave.py`, 7 rounds; before = `d502677`, after = this commit). Write cost
+of `kyto_sink.py` (arm minus `--sink none`) beside anndata's equal-content `write_h5ad`
+(arm minus the read):
+
+| 50k | before | after | after / before | anndata | after / anndata (target) | 12.1 quiet x after / before |
+|---|---|---|---|---|---|---|
+| 1 thread | 1.275 | **0.363** | 0.28 | 0.292 | **1.24x** (<= 1.5x, met) | 1.25 -> 0.36 s |
+| 4 threads | 0.715 | **0.294** | 0.41 | 0.292 | **1.01x** (<= 1.0x, met within noise) | 0.75 -> 0.31 s |
+| 10 threads | 0.647 | **0.309** | 0.48 | 0.281 | **1.10x** (<= 1.0x, **missed by 0.03 s**) | 0.64 -> 0.31 s |
+
+(4 and 10 threads: the final build, timed against the first after-build and anndata in a
+second interleaved run; 1 thread from the first, the cache change is within noise there.)
+CPU seconds of the write on 10 threads: before 1.55, after 0.16, anndata 0.07.
+
+What is left is the operating system's: the `pwrite`s and the `close` that waits while
+macOS writes about 240 MB back to the external SSD (0.24 of 0.31 s on 10 threads, in the
+profile), the same for anndata, plus kyto's fsync of the finished file (the atomic write's
+durability, 2.7) and a 1.7% larger file (the last, partial chunk of each of the 9 CSR
+arrays). The 10-thread target needs a cut below the disk's own write time, so it was not
+chased further.
+
+`sink_zarr` is no slower (write cost after / before 0.98, 0.95 and 0.92 at 1, 4 and 10
+threads; its code path only moved behind the shared writer).
+
+**The workflow's `write` row** (`kyto_steps.py --child write` with `--sink h5ad` minus
+`--child umap`, before and after interleaved, 5 rounds; load 2.1 to 11 while a bug hunter
+ran): 1 thread 1.40 -> **0.33 s**, 4 threads 0.84 -> **0.33 s**, 10 threads 0.84 ->
+**0.27 s**.
+
+**Peak RSS** of the workflow run through `sink_h5ad` (held store of 12.10 included): 1
+thread 1,481 -> 1,444 MB, 4 threads 1,796 -> 1,685 MB, 10 threads 1,449 -> 1,427 MB. The
+copy benchmark: 266 -> 261 MB (1 thread), 324 -> 231 MB (10 threads).
+
+**anndata's read** of the file (`anndata.read_h5ad`, process minus `import anndata`, 9
+interleaved rounds, page cache warm): pre-12.8 export 0.052 s, streamed (chunked) 0.061
+s, a file anndata wrote itself 0.071 s. Not notably slower.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

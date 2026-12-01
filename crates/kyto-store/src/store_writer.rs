@@ -283,7 +283,13 @@ impl StoreWriter {
     /// - `KY-E110` if a write fails, or an earlier one did; the writer is then unusable.
     pub fn push(&mut self, blocks: &[CellBlock]) -> Result<(), KytoError> {
         self.check_usable()?;
-        let n_rows = self.check_blocks(blocks)?;
+        let n_rows = check_blocks(
+            "StoreWriter::push",
+            blocks,
+            &self.names,
+            &self.dtypes,
+            self.genes.height() as u64,
+        )?;
         let total = self.n_cells + n_rows;
         if total > u64::from(u32::MAX) {
             return Err(KytoError::LimitExceeded {
@@ -366,7 +372,7 @@ impl StoreWriter {
         }
         let n_genes = self.genes.height() as u64;
         TileGrid::new(n_cells, n_genes, self.tiling)?;
-        self.check_members(n_cells, n_genes)?;
+        check_members(&self.embeddings, &self.graphs, n_cells, n_genes)?;
 
         // Format.md §10.2, at the end: arrays' zarr.json and tile_offsets, ...
         let mut summaries = Vec::with_capacity(self.layers.len());
@@ -464,119 +470,126 @@ impl StoreWriter {
         }
         Ok(())
     }
+}
 
-    /// Check the embeddings and graphs against the store's `n_cells` and `n_genes`.
-    fn check_members(&self, n_cells: u64, n_genes: u64) -> Result<(), KytoError> {
-        let invalid = |parameter: String, value: String, accepted: String| {
-            Err(KytoError::InvalidParameter {
-                parameter,
-                value,
-                accepted,
-            })
-        };
-        let names = self
-            .embeddings
+/// Check `embeddings` and `graphs` against the output's `n_cells` and `n_genes`
+/// (shared with the `.h5ad` writer, task 12.8).
+pub(crate) fn check_members(
+    embeddings: &[Embedding],
+    graphs: &[Graph],
+    n_cells: u64,
+    n_genes: u64,
+) -> Result<(), KytoError> {
+    let invalid = |parameter: String, value: String, accepted: String| {
+        Err(KytoError::InvalidParameter {
+            parameter,
+            value,
+            accepted,
+        })
+    };
+    let names = embeddings
+        .iter()
+        .map(|embedding| ("embedding", embedding.name.as_str()))
+        .chain(graphs.iter().map(|graph| ("graph", graph.name.as_str())));
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for (kind, name) in names {
+        validate_member_name(kind, name)?;
+        if let Some((_, earlier)) = seen
             .iter()
-            .map(|embedding| ("embedding", embedding.name.as_str()))
-            .chain(
-                self.graphs
-                    .iter()
-                    .map(|graph| ("graph", graph.name.as_str())),
-            );
-        let mut seen: Vec<(&str, &str)> = Vec::new();
-        for (kind, name) in names {
-            validate_member_name(kind, name)?;
-            if let Some((_, earlier)) = seen.iter().find(|(seen_kind, earlier)| {
-                *seen_kind == kind && earlier.eq_ignore_ascii_case(name)
-            }) {
-                return Err(KytoError::MemberExists {
-                    kind: kind.to_owned(),
-                    name: name.to_owned(),
-                    existing: (*earlier).to_owned(),
-                });
-            }
-            seen.push((kind, name));
+            .find(|(seen_kind, earlier)| *seen_kind == kind && earlier.eq_ignore_ascii_case(name))
+        {
+            return Err(KytoError::MemberExists {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                existing: (*earlier).to_owned(),
+            });
         }
-        for embedding in &self.embeddings {
-            let (rows, axis) = match embedding.axis {
-                Axis::Cells => (n_cells, "cell"),
-                Axis::Genes => (n_genes, "gene"),
-            };
-            let values = embedding.values.len() as u64;
-            if embedding.width == 0 || values != rows * embedding.width {
-                return invalid(
-                    format!("embedding '{}'", embedding.name),
-                    format!("{values} values of width {}", embedding.width),
-                    format!("width at least 1 and one row per {axis} ({rows} rows)"),
-                );
-            }
-        }
-        for graph in &self.graphs {
-            if let Some(problem) = graph.check(n_cells) {
-                return invalid(
-                    format!("graph '{}'", graph.name),
-                    problem,
-                    format!("CSR over the store's {n_cells} cells (format.md section 7)"),
-                );
-            }
-        }
-        Ok(())
+        seen.push((kind, name));
     }
-
-    /// Check one push and return its row count (0 for a store without layers).
-    fn check_blocks(&self, blocks: &[CellBlock]) -> Result<u64, KytoError> {
-        let invalid = |context: String, problem: String| {
-            Err(KytoError::InvalidCellBlock { context, problem })
+    for embedding in embeddings {
+        let (rows, axis) = match embedding.axis {
+            Axis::Cells => (n_cells, "cell"),
+            Axis::Genes => (n_genes, "gene"),
         };
-        if blocks.len() != self.layers.len() {
+        let values = embedding.values.len() as u64;
+        if embedding.width == 0 || values != rows * embedding.width {
             return invalid(
-                "StoreWriter::push".to_owned(),
+                format!("embedding '{}'", embedding.name),
+                format!("{values} values of width {}", embedding.width),
+                format!("width at least 1 and one row per {axis} ({rows} rows)"),
+            );
+        }
+    }
+    for graph in graphs {
+        if let Some(problem) = graph.check(n_cells) {
+            return invalid(
+                format!("graph '{}'", graph.name),
+                problem,
+                format!("CSR over the store's {n_cells} cells (format.md section 7)"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check one push of `context` (`StoreWriter::push`, ...) against the layers `names`
+/// of `dtypes` over `n_genes` genes; its row count (0 without layers).
+pub(crate) fn check_blocks(
+    context: &str,
+    blocks: &[CellBlock],
+    names: &[String],
+    dtypes: &[ValueDtype],
+    n_genes: u64,
+) -> Result<u64, KytoError> {
+    let invalid =
+        |context: String, problem: String| Err(KytoError::InvalidCellBlock { context, problem });
+    if blocks.len() != names.len() {
+        return invalid(
+            context.to_owned(),
+            format!(
+                "got {} blocks for {} layers; push one block per layer, in layer order",
+                blocks.len(),
+                names.len()
+            ),
+        );
+    }
+    let n_rows = blocks.first().map_or(0, CellBlock::n_rows);
+    for ((block, name), dtype) in blocks.iter().zip(names).zip(dtypes) {
+        if block.n_genes() != n_genes {
+            return invalid(
+                format!("{context}, layer '{name}'"),
                 format!(
-                    "got {} blocks for {} layers; push one block per layer, in layer order",
-                    blocks.len(),
-                    self.layers.len()
+                    "the block has {} genes but the store has {n_genes}",
+                    block.n_genes()
                 ),
             );
         }
-        let n_genes = self.genes.height() as u64;
-        let n_rows = blocks.first().map_or(0, CellBlock::n_rows);
-        for ((block, name), dtype) in blocks.iter().zip(&self.names).zip(&self.dtypes) {
-            if block.n_genes() != n_genes {
-                return invalid(
-                    format!("StoreWriter::push, layer '{name}'"),
-                    format!(
-                        "the block has {} genes but the store has {n_genes}",
-                        block.n_genes()
-                    ),
-                );
-            }
-            if block.n_rows() != n_rows {
-                return invalid(
-                    format!("StoreWriter::push, layer '{name}'"),
-                    format!(
-                        "the block has {} rows but the block of layer '{}' has {n_rows}",
-                        block.n_rows(),
-                        self.names[0]
-                    ),
-                );
-            }
-            let block_dtype = match block.data() {
-                CellValues::F32(_) => ValueDtype::F32,
-                CellValues::U32(_) => ValueDtype::U32,
-            };
-            if block_dtype != *dtype {
-                return invalid(
-                    format!("StoreWriter::push, layer '{name}'"),
-                    format!(
-                        "the layer stores {} but the block holds {}",
-                        dtype.zarr_name(),
-                        block_dtype.zarr_name()
-                    ),
-                );
-            }
+        if block.n_rows() != n_rows {
+            return invalid(
+                format!("{context}, layer '{name}'"),
+                format!(
+                    "the block has {} rows but the block of layer '{}' has {n_rows}",
+                    block.n_rows(),
+                    names[0]
+                ),
+            );
         }
-        Ok(n_rows as u64)
+        let block_dtype = match block.data() {
+            CellValues::F32(_) => ValueDtype::F32,
+            CellValues::U32(_) => ValueDtype::U32,
+        };
+        if block_dtype != *dtype {
+            return invalid(
+                format!("{context}, layer '{name}'"),
+                format!(
+                    "the layer stores {} but the block holds {}",
+                    dtype.zarr_name(),
+                    block_dtype.zarr_name()
+                ),
+            );
+        }
     }
+    Ok(n_rows as u64)
 }
 
 /// Mark the Enum column `name` ordered.

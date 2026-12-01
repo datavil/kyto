@@ -13,14 +13,18 @@
 //! [`Pipeline::sink`] drains the output's stream into 2.5's [`StoreWriter`] (each block
 //! pushed as it arrives, the blocks recycled) and finishes it with the cell table of
 //! the kept cells and the gene table of the genes present (5.8's [`crate::Genes`]). An
-//! `.h5ad` is written as a store in a hidden temporary directory next to the target,
-//! exported by 2.7's [`kyto_store::sink_h5ad`] (the plan's default layer as `X`), and
-//! deleted. Every write (the writer's pushes and finish, the `.h5ad` export) runs on
-//! the run's rayon pool, of the threads asked for (R7, task 5.20). Any error or a
+//! `.h5ad` is drained the same way into [`H5adWriter`] (task 12.8: the plan's default
+//! layer as `X`, the content 2.7's export gives for the same store, with no store
+//! compressed and decoded in between); one whose positions might not fit int32
+//! ([`H5adWriter::fits`], from the scanned cells and the output's genes) is still
+//! written as a store in a hidden temporary directory next to the target, exported by
+//! 2.7's [`kyto_store::sink_h5ad`] and deleted. Every write (the writer's pushes and
+//! finish, the `.h5ad` export) runs on the run's rayon pool, of the threads asked for
+//! (R7, task 5.20). Any error or a
 //! cancel (`KY-E503`) leaves the target as it was: the writers write to temporaries
 //! renamed on success, and each checks the run's cancel flag once more right before
 //! its rename ([`kyto_store::CommitCheck`]), so a cancel that comes
-//! after the last block (while the tables are written, or during the `.h5ad` export)
+//! after the last block (while the tables are written, or during an `.h5ad` export)
 //! still leaves no target. Once the target is renamed into place the sink has
 //! finished: a later cancel changes nothing.
 //! Embeddings and graphs (task 5.11): every one the output reads is written, from the
@@ -50,8 +54,8 @@ use kyto_core::{Axis, CellExpr, ColumnDtype, ExprNode, GeneExpr, Lineage, Source
 use kyto_error::KytoError;
 use kyto_plan::{Columns, Member, Members, Plan, Sink, Transform, all_members};
 use kyto_store::{
-    CellBlock, Embedding, Graph, LayerSpec, LayerWriteOptions, SinkH5adOptions, StoreWriter,
-    TableAxis, Tiling, ValueDtype, read_table, sink_h5ad_checked,
+    CellBlock, CommitCheck, Embedding, Graph, H5adWriter, LayerSpec, LayerWriteOptions,
+    SinkH5adOptions, StoreWriter, TableAxis, Tiling, ValueDtype, read_table, sink_h5ad_checked,
 };
 use polars::prelude::{Column, DataFrame, DataType, IdxCa, IdxSize, NamedFrom, Series};
 use zarrs::filesystem::FilesystemStore;
@@ -419,57 +423,26 @@ impl Pipeline {
         };
         let target = PathBuf::from(spec.target.path());
         check_target(spec, &target, Path::new(&self.store), overwrite)?;
-        match &spec.target {
-            Sink::Zarr { .. } => self
-                .write_store(spec, storage, options, &target, overwrite)
-                .map(|(cells, _)| cells),
-            Sink::H5ad { .. } => {
-                let parent = match target.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => parent,
-                    _ => Path::new("."),
-                };
-                // A hidden directory next to the target, deleted when dropped (on
-                // success, error or panic; a killed process leaves it, as 2.7's file).
-                let scratch = tempfile::Builder::new()
-                    .prefix(".kyto-sink-")
-                    .tempdir_in(parent)
-                    .map_err(|error| KytoError::StoreIo {
-                        operation: "create a temporary store".to_owned(),
-                        path: parent.display().to_string(),
-                        detail: error.to_string(),
-                    })?;
-                let store = scratch.path().join("store");
-                let control = options.control.clone();
-                let (cells, thread_pool) =
-                    self.write_store(spec, storage, options, &store, false)?;
-                let export = SinkH5adOptions {
-                    x_layer: spec.x_layer.clone(),
-                    overwrite,
-                    ..SinkH5adOptions::default()
-                };
-                // The export is not cancellable midway (5.7 Open (2)); a cancel during
-                // it is seen here, before the file appears.
-                // On the run's pool (R7, task 5.20): the export's reads of the
-                // temporary store decode on the current rayon pool.
-                thread_pool
-                    .install(|| sink_h5ad_checked(&store, &target, &export, &|| control.check()))?;
-                Ok(cells)
-            }
-        }
+        let destination = match &spec.target {
+            Sink::Zarr { .. } => Destination::Store,
+            Sink::H5ad { .. } => Destination::H5ad,
+        };
+        self.write_output(spec, storage, options, &target, overwrite, destination)
     }
 
-    /// Stream the plan into a store at `target`; the cells written and the run's rayon
-    /// pool. Every write runs on that pool, never on rayon's global one, so the sink
-    /// uses the threads asked for and no more (R7, task 5.20); the stream is read
-    /// outside it (a pool thread waiting for a block would stall a one-thread run).
-    fn write_store<S>(
+    /// Stream the plan into `destination` at `target`; the cells written. Every write
+    /// runs on the run's rayon pool, never on rayon's global one, so the sink uses the
+    /// threads asked for and no more (R7, task 5.20); the stream is read outside it (a
+    /// pool thread waiting for a block would stall a one-thread run).
+    fn write_output<S>(
         &self,
         spec: &SinkSpec,
         storage: Arc<S>,
         options: ExecuteOptions,
         target: &Path,
         overwrite: bool,
-    ) -> Result<(u64, Arc<rayon::ThreadPool>), KytoError>
+        destination: Destination,
+    ) -> Result<u64, KytoError>
     where
         S: ?Sized + ReadableStorageTraits + Send + Sync + 'static,
     {
@@ -484,7 +457,14 @@ impl Pipeline {
         };
         let genes = select_columns(&genes, &spec.genes, None, TableAxis::Genes, &self.store)?;
         let mut writer = thread_pool.install(|| {
-            StoreWriter::create(target, &genes, &spec.layers, spec.tiling, overwrite)
+            OutputWriter::create(
+                spec,
+                &genes,
+                target,
+                overwrite,
+                destination,
+                self.grid.n_cells(),
+            )
         })?;
         for (axis, columns) in [
             (TableAxis::Cells, &spec.cells),
@@ -587,22 +567,182 @@ impl Pipeline {
                     weights: graph.weights,
                 });
             }
-            if let Some(plan) = &spec.plan {
-                writer.set_seeds(plan_seeds(plan));
-                writer.set_plan(plan.clone());
+            if let Some(store) = writer.store() {
+                if let Some(plan) = &spec.plan {
+                    store.set_seeds(plan_seeds(plan));
+                    store.set_plan(plan.clone());
+                }
+                let mut timings = timings.clone();
+                timings.insert(spec.node, streamed.elapsed().as_secs_f64());
+                store.set_run(started_at, timings);
+                store.set_device(spec.device);
+                if let Some(devices) = &spec.devices {
+                    store.set_devices(devices.clone());
+                }
             }
-            let mut timings = timings.clone();
-            timings.insert(spec.node, streamed.elapsed().as_secs_f64());
-            writer.set_run(started_at, timings);
-            writer.set_device(spec.device);
-            if let Some(devices) = &spec.devices {
-                writer.set_devices(devices.clone());
-            }
-            // The last cancel point: after it, the store is renamed into place.
-            writer.finish_checked(&cells, None, &|| control.check())?;
+            // The last cancel point: after it, the target is renamed into place.
+            writer.finish_checked(&cells, spec, target, overwrite, &|| control.check())?;
             Ok(n_cells)
         })?;
-        Ok((n_cells, thread_pool))
+        Ok(n_cells)
+    }
+}
+
+/// What a sink writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// A kyto store (`sink_zarr`).
+    Store,
+    /// An `.h5ad` file (`sink_h5ad`).
+    H5ad,
+}
+
+/// The writer a sink drains its stream into.
+enum OutputWriter {
+    /// A kyto store at the target.
+    Store(StoreWriter),
+    /// An `.h5ad` file written straight from the stream (task 12.8).
+    H5ad(H5adWriter),
+    /// An `.h5ad` too large for int32 positions in advance
+    /// ([`H5adWriter::fits`]): a store in a hidden directory next to the target
+    /// (deleted when dropped, on success, error or panic), exported by 2.7's
+    /// [`kyto_store::sink_h5ad`] at the end, as before 12.8.
+    H5adThroughStore(StoreWriter, tempfile::TempDir),
+}
+
+impl OutputWriter {
+    /// Start writing `destination` at `target` with the gene table `genes`; an output
+    /// of at most `max_cells` cells.
+    fn create(
+        spec: &SinkSpec,
+        genes: &DataFrame,
+        target: &Path,
+        overwrite: bool,
+        destination: Destination,
+        max_cells: u64,
+    ) -> Result<Self, KytoError> {
+        let n_genes = genes.height() as u64;
+        match destination {
+            Destination::Store => Ok(Self::Store(StoreWriter::create(
+                target,
+                genes,
+                &spec.layers,
+                spec.tiling,
+                overwrite,
+            )?)),
+            Destination::H5ad if H5adWriter::fits(max_cells, n_genes) => {
+                Ok(Self::H5ad(H5adWriter::create(
+                    target,
+                    genes,
+                    &spec.layers,
+                    spec.x_layer.as_deref(),
+                    max_cells,
+                    overwrite,
+                )?))
+            }
+            Destination::H5ad => {
+                let parent = match target.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+                // A killed process leaves it, as 2.7's file.
+                let scratch = tempfile::Builder::new()
+                    .prefix(".kyto-sink-")
+                    .tempdir_in(parent)
+                    .map_err(|error| KytoError::StoreIo {
+                        operation: "create a temporary store".to_owned(),
+                        path: parent.display().to_string(),
+                        detail: error.to_string(),
+                    })?;
+                let store = StoreWriter::create(
+                    &scratch.path().join("store"),
+                    genes,
+                    &spec.layers,
+                    spec.tiling,
+                    false,
+                )?;
+                Ok(Self::H5adThroughStore(store, scratch))
+            }
+        }
+    }
+
+    fn mark_ordered(&mut self, axis: TableAxis, column: &str) {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => {
+                writer.mark_ordered(axis, column);
+            }
+            Self::H5ad(writer) => writer.mark_ordered(axis, column),
+        }
+    }
+
+    /// Lineage is part of a store's `schema.json`; an `.h5ad` has no place for it.
+    fn set_lineage(&mut self, axis: TableAxis, column: &str, lineage: Lineage) {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => {
+                writer.set_lineage(axis, column, lineage);
+            }
+            Self::H5ad(_) => {}
+        }
+    }
+
+    fn push(&mut self, blocks: &[CellBlock]) -> Result<(), KytoError> {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => writer.push(blocks),
+            Self::H5ad(writer) => writer.push(blocks),
+        }
+    }
+
+    fn add_embedding(&mut self, embedding: Embedding) {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => {
+                writer.add_embedding(embedding);
+            }
+            Self::H5ad(writer) => writer.add_embedding(embedding),
+        }
+    }
+
+    fn add_graph(&mut self, graph: Graph) {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => writer.add_graph(graph),
+            Self::H5ad(writer) => writer.add_graph(graph),
+        }
+    }
+
+    /// The store writer, for what only `provenance.json` records (an `.h5ad` has none).
+    fn store(&mut self) -> Option<&mut StoreWriter> {
+        match self {
+            Self::Store(writer) | Self::H5adThroughStore(writer, _) => Some(writer),
+            Self::H5ad(_) => None,
+        }
+    }
+
+    /// Finish the target with the cell table `cells`; `before_commit` is the last
+    /// cancel check before the target is renamed into place.
+    fn finish_checked(
+        self,
+        cells: &DataFrame,
+        spec: &SinkSpec,
+        target: &Path,
+        overwrite: bool,
+        before_commit: CommitCheck<'_>,
+    ) -> Result<(), KytoError> {
+        match self {
+            Self::Store(writer) => writer.finish_checked(cells, None, before_commit),
+            Self::H5ad(writer) => writer.finish_checked(cells, before_commit),
+            Self::H5adThroughStore(writer, scratch) => {
+                let store = scratch.path().join("store");
+                writer.finish_checked(cells, None, before_commit)?;
+                let export = SinkH5adOptions {
+                    x_layer: spec.x_layer.clone(),
+                    overwrite,
+                    ..SinkH5adOptions::default()
+                };
+                // The export is not cancellable midway (5.7 Open (2)); a cancel during
+                // it is seen here, before the file appears. Its reads of the temporary
+                // store decode on the current rayon pool (the run's, R7, task 5.20).
+                sink_h5ad_checked(&store, target, &export, before_commit)
+            }
+        }
     }
 }
 

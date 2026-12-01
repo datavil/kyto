@@ -566,9 +566,10 @@ fn a_cancel_after_the_last_block_leaves_no_target() {
     write_store(&store);
     let out = work.path().join("out");
     std::fs::create_dir(&out).unwrap();
-    // When the sink is past its stream: `sink_zarr`'s temporary store has its root
-    // `zarr.json` (written last, before the tree is synced and renamed); `sink_h5ad`'s
-    // export has started its temporary file (its store is written by then).
+    // When the sink is past its stream (every block computed) and its target is not yet
+    // renamed: `sink_zarr`'s temporary store has its root `zarr.json` (written last,
+    // before the tree is synced and renamed); `sink_h5ad`'s temporary file exists (since
+    // 12.8 from the first block on, so the progress decides).
     let cases: [(Sink, &str, &'static str, Option<&'static str>); 2] = [
         (
             Sink::Zarr {
@@ -603,7 +604,9 @@ fn a_cancel_after_the_last_block_leaves_no_target() {
                 let (control, finished, out) = (control.clone(), finished.clone(), out.clone());
                 move || {
                     while !finished.load(Ordering::SeqCst) {
-                        if appeared(&out, prefix, member) {
+                        let progress = control.progress();
+                        let streamed = progress.total > 0 && progress.done == progress.total;
+                        if streamed && appeared(&out, prefix, member) {
                             control.cancel();
                             break;
                         }
