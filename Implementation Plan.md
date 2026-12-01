@@ -95,27 +95,35 @@ The gaps rated 7 or more against the single-cell best practices book (feature-ga
 - [ ] **6.20 Pseudobulk differential expression.** `aggregate` over several `by` columns (sample × cell type) with a cell count per group and edgeR-style `filter_by_expr`, then a negative-binomial GLM with Wald tests (the DESeq2 method). Origin: DESeq2 and edgeR (R), PyDESeq2 (Python). Significance 9/10: the book's recommended way to test conditions across samples. The sums stream; the fit runs on the small samples × genes matrix.
   - Depends: 6.19
   - Done when: log2 fold changes, p-values and adjusted p-values match PyDESeq2 within stated tolerances on a fixture with replicates; groups below the count threshold are dropped as edgeR's `filterByExpr` does; deviations.md records any difference.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.21 Native Harmony integration.** Harmony on a kyto PCA embedding (cells × 50, fits in memory at 1M cells), so the default batch integration needs no extra package. scVI and scANVI stay interop (6.11). Origin: harmony (R), harmonypy (Python). Significance 9/10: batch integration is in most multi-sample analyses.
   - Depends: 6.5, 6.11
   - Done when: the corrected embedding matches harmonypy within stated tolerances on a two-batch fixture, results are identical across thread counts (R11), and integration metrics (batch mixing, label conservation) are no worse than harmonypy's.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.22 Outlier QC by MADs.** A cell expression such as `qc.is_outlier(expr, n_mads=5, by="sample")` (median and MAD over cells, per group) and `pct_counts_in_top_N_genes` (deviations.md row "QC outputs not provided"). Origin: the scanpy workflow of the book and scater's `isOutlier` (R). Significance 8/10: automatic thresholds replace hand-picked cut-offs.
   - Depends: 6.1
   - Done when: outlier flags equal scater's `isOutlier` and the book's Python function on pbmc3k and a multi-sample fixture; `pct_counts_in_top_N_genes` matches scanpy's `calculate_qc_metrics`.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.23 Analytic Pearson residuals.** `normalize_pearson_residuals(theta, clip)` as a lazy per-block map from gene and cell totals (two statistics passes), and `highly_variable_genes(flavor="pearson_residuals")`. Origin: scanpy `experimental.pp` (Python), sctransform's analytic form (R). Significance 7/10: the book's recommended normalization for UMI counts.
   - Depends: 6.2, 6.3
   - Done when: residuals and selected genes match `sc.experimental.pp` within stated tolerances on pbmc3k; the map streams with peak memory bounded by one block plus the per-gene and per-cell totals.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.24 Deviance gene selection.** `highly_variable_genes(flavor="deviance")`: binomial deviance per gene on counts, optional `batch_key`, one streamed pass. Origin: scry `devianceFeatureSelection` (R). Significance 7/10: the book's recommended feature selection.
   - Depends: 6.3
   - Done when: deviances and the selected genes match scry on a fixture exported from R, within stated tolerances.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.25 Ambient RNA removal.** Import the raw (unfiltered) 10x matrix as a second source, estimate the soup profile from empty droplets, and correct counts per cluster (the SoupX method). Origin: SoupX (R). Significance 7/10: ambient contamination skews markers and DE in droplet data.
   - Depends: 2.6, 6.8
   - Done when: the estimated contamination fraction and corrected counts match SoupX on a fixture exported from R, within stated tolerances; the soup sum and the correction both stream.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.26 Gene set and TF activity scores.** A per-cell scoring step for a weighted gene-set network (ULM first, then AUCell), taking the network as a Polars frame (CollecTRI, PROGENy or MSigDB supplied by the user, e.g. from decoupler), plus scanpy's `score_genes`. Origin: decoupler (Python and R), scanpy. Significance 7/10: pathway and transcription-factor activity per cell.
   - Depends: 6.2
   - Done when: ULM, AUCell and `score_genes` results match decoupler and scanpy on pbmc3k within stated tolerances; scoring streams with one block in memory.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.27 CellTypist annotation.** Apply a CellTypist logistic-regression model (its saved weights) as a per-cell streamed score, with majority voting over clusters. Origin: CellTypist (Python). Significance 7/10: automated cell-type labels from a pretrained reference.
   - Depends: 6.2, 6.8
   - Done when: predicted labels and probabilities equal `celltypist.annotate` on pbmc3k with a published model, with and without majority voting.
+  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 
 ## 7. Python API (`kyto-py`, `python/kyto`)
 
