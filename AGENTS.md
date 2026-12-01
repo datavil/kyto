@@ -230,6 +230,7 @@ leave a backlog: write hints, docstrings and coded errors as you go.
 | `.github/workflows/` | CI (`ci.yml`), benchmarks (`benchmarks.yml`), the release (`release.yml`, 10.6: `docs/release.md` has the checklist) |
 | `.claude/agents/` | sub agent definitions (`bug-hunter`) |
 | `deviations.md` | every deviation from scanpy or anndata |
+| `INDEX.md` | map of the repo and where the work stands, for an agent taking over |
 
 Pipeline:
 
