@@ -86,12 +86,7 @@ Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14,
 
 Goal: the standard scanpy workflow, streamed, with each step checked against scanpy on the 1.5 fixtures.
 
-Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17, 6.19): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
-
-- [ ] **6.18 Neighbours on 1 thread at scanpy's time.** In 10.8's workflow, neighbours on 1 thread take 29.0 s with exact search (blocked brute force, O(n²)) and 20.9 s with HNSW, against pynndescent's 9.8 s warm (3.0x, 2.1x). HNSW is also slower than exact search from 4 threads up (14 s, flat: insertion is sequential for R11). Make one search, with recall of at least 0.99, reach scanpy's time on 1 thread without losing the exact search's 4 and 10 thread times. (added Nov 20, 2026, from 10.8's measurement) Carried out as 12.4 and 12.5 (Nov 28, 2026).
-  - Depends: 6.17
-  - Done when: `kyto_steps.py` on the 50k data gives a neighbours step of at most 11.8 s on 1 thread (1.2x scanpy's warm 9.8 s) with mean recall of at least 0.99 against exact search and Leiden ARI of 1.0 against scanpy; neighbours on 4 and 10 threads no slower than 10.8's exact times (8.2 s, 4.6 s); results identical across thread counts (R11); `performance.md` and deviations.md updated.
-  - Parity: [`neighbors_parity.rs`](crates/kyto-exec/tests/it/neighbors_parity.rs) must keep passing; [tolerances](tests/parity/tolerances.toml) `neighbors.*`.
+Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17, 6.18, 6.19): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
 
 ### Best-practice features (from [feature-gaps.md](feature-gaps.md), added Dec 1, 2026)
 
@@ -201,16 +196,9 @@ M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "prema
 
 Goal: every performance-critical step is profiled, benchmarked against scanpy, and made faster by a written, approved strategy, with no loss of accuracy. The target machine is an Apple Silicon Mac, and the aim is to beat scanpy there in time and in peak memory, preferably many times over (section 0, Nov 27, 2026); other platforms are measured later.
 
-Done (12.1, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
+Done (12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10, 12.11, 12.12): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#12-optimization-m6-after-the-feature-milestones).
 
 Accuracy rule for all of 12: a change that keeps the algorithm gives bit-identical output (R11) at every thread count; a change that alters the algorithm (an approximation, a different solver, lower precision) stays inside the 10.2 tolerance table without loosening any entry, keeps the cluster labels (ARI against the unoptimized run reported), and is recorded in `deviations.md`. A speed-up that fails this is not taken.
-
-- [ ] **12.2 A speed strategy for each step.** Split by step (user, Nov 28, 2026: one session per slow step, not one session for all of them): each of 12.4–12.10 writes and gets approval for its own strategy, so 12.2 is done when they are. From 12.1, write one strategy per step that is slower than scanpy or large in the workflow's time: the cause (from the profile), the options (algorithmic, memory traffic, SIMD, threading, I/O, GPU; on Apple Silicon also Accelerate's BLAS and vDSP for the matrix products, the Metal GPU through wgpu (9.2, 9.8, 9.10), and unified memory to skip host copies between devices), the expected gain, the accuracy risk under the rule above, and the order to do them in. Fold the earlier findings (5.22–5.24, 6.15, 6.18, 10.4) into it. (added Nov 21, 2026)
-  - Depends: 12.1
-  - Done when: the strategies are in `performance.md` and the user has approved them and a stop condition for each (a target time or a time box, AGENTS.md); each approved strategy is a plan task under 12.3 with a measurable Done-when.
-- [ ] **12.3 Implement the approved strategies.** Carried out inside 12.4–12.10, one step each. One task per strategy (12.3.1, 12.3.2, ...), each measured before and after on the 12.1 benchmark, run alone on a quiet machine, with the accuracy rule checked. (added Nov 21, 2026)
-  - Depends: 12.2
-  - Done when: every 12.3.x task is done or closed by its stop condition, and the 12.1 table is re-measured with the new numbers.
 
 Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`). Each one runs in its own session, alone on the machine, and does three things in order: profile its step with `samply` and name the hotspots; write the strategy in `performance.md` (cause, options, expected gain, accuracy risk under the rule above) and stop for the user's approval of it and of a stop condition; then implement, re-measure on the 12.1 benchmark (50k at 1, 4 and 10 threads, and 1M where the step runs there) and record before and after. Numbers below are kyto / scanpy at 50k cells, 10 threads, from Nov 27, 2026. (added Nov 28, 2026, at the user's request)
 
