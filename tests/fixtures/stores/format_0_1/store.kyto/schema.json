@@ -1,0 +1,50 @@
+{
+  "n_cells": 300,
+  "n_genes": 40,
+  "tiling": {
+    "cell_block_size": 64,
+    "gene_block_size": 16
+  },
+  "cells": {
+    "columns": [
+      {
+        "name": "cell_id",
+        "dtype": "String"
+      },
+      {
+        "name": "group",
+        "dtype": "Enum",
+        "n_categories": 3,
+        "ordered": false
+      }
+    ]
+  },
+  "genes": {
+    "columns": [
+      {
+        "name": "gene_id",
+        "dtype": "String"
+      },
+      {
+        "name": "symbol",
+        "dtype": "Enum",
+        "n_categories": 40,
+        "ordered": false
+      }
+    ]
+  },
+  "layers": [
+    {
+      "name": "counts",
+      "dtype": "float32",
+      "nnz": 2456
+    },
+    {
+      "name": "umi",
+      "dtype": "uint32",
+      "nnz": 2456
+    }
+  ],
+  "embeddings": [],
+  "graphs": []
+}

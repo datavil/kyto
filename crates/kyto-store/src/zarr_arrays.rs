@@ -22,6 +22,7 @@ use zarrs::filesystem::FilesystemStore;
 use zarrs::group::GroupBuilder;
 use zarrs::storage::WritableStorageTraits;
 
+use crate::store_version::{FORMAT_VERSION, index_dtype};
 use crate::tiling::TileGrid;
 use crate::value::LayerValue;
 use crate::write_options::LayerWriteOptions;
@@ -123,8 +124,33 @@ impl LayerArrays<'_> {
         self.build("tile_offsets", &mut builder, &["tile"])
     }
 
-    /// `indices` (`uint32`) or `data` (`float32`/`uint32`): `[nnz]`, shards of `S`
-    /// entries holding inner chunks of `K`.
+    /// `indices`: `[nnz]`, chunked as [`LayerArrays::entries`], `uint16` when the gene
+    /// blocks are at most 65,536 wide, else `uint32` (format.md §4.2, this kyto's
+    /// `FORMAT_VERSION`). Write it with [`store_index_1d`] or [`store_index_shard`].
+    pub(crate) fn indices(&self) -> Result<StoreArray, KytoError> {
+        let options = self.options;
+        let data_type = index_dtype(FORMAT_VERSION, self.grid.gene_block_size());
+        let mut builder = if data_type == DataType::UInt16 {
+            ArrayBuilder::new(
+                vec![self.nnz],
+                vec![options.nnz_shard_size],
+                data_type,
+                0_u16,
+            )
+        } else {
+            ArrayBuilder::new(
+                vec![self.nnz],
+                vec![options.nnz_shard_size],
+                data_type,
+                0_u32,
+            )
+        };
+        builder.array_to_bytes_codec(sharding(&[options.nnz_chunk_size], options.zstd_level)?);
+        self.build("indices", &mut builder, &["entry"])
+    }
+
+    /// `data` (`float32`/`uint32`): `[nnz]`, shards of `S` entries holding inner
+    /// chunks of `K`.
     pub(crate) fn entries<T: LayerValue>(&self, name: &str) -> Result<StoreArray, KytoError> {
         let options = self.options;
         let mut builder = ArrayBuilder::new(
@@ -187,6 +213,63 @@ pub(crate) fn store_1d<T: Element + Copy>(
         store_chunk(array, &[chunk as u64], elements)?;
     }
     Ok(())
+}
+
+/// Local gene indices (each below its gene block's width) at the width of the
+/// `indices` array: `None` for `uint32`, else the `u16` values (format.md §4.2).
+fn narrowed(array: &StoreArray, indices: &[u32]) -> Option<Vec<u16>> {
+    (*array.data_type() == DataType::UInt16).then(|| {
+        indices
+            .iter()
+            // `indices()` makes the array uint16 only when every local index fits, and
+            // the encoder stores indices below the block width (checked CSR input).
+            .map(|&index| {
+                debug_assert!(index <= u32::from(u16::MAX), "local index {index} > u16");
+                u16::try_from(index).unwrap_or(u16::MAX)
+            })
+            .collect()
+    })
+}
+
+/// [`store_1d`] for a layer's `indices`, at the array's width.
+pub(crate) fn store_index_1d(
+    array: &StoreArray,
+    indices: &[u32],
+    chunk_len: u64,
+) -> Result<(), KytoError> {
+    match narrowed(array, indices) {
+        Some(narrow) => store_1d(array, &narrow, chunk_len, 0),
+        None => store_1d(array, indices, chunk_len, 0),
+    }
+}
+
+/// [`store_shard`] for a layer's `indices`, at the array's width.
+pub(crate) fn store_index_shard(
+    storage: &FilesystemStore,
+    array: &StoreArray,
+    chunk_indices: &[u64],
+    indices: &[u32],
+    inner_len: usize,
+    zstd_level: i32,
+) -> Result<(), KytoError> {
+    match narrowed(array, indices) {
+        Some(narrow) => store_shard(
+            storage,
+            array,
+            chunk_indices,
+            &narrow,
+            inner_len,
+            zstd_level,
+        ),
+        None => store_shard(
+            storage,
+            array,
+            chunk_indices,
+            indices,
+            inner_len,
+            zstd_level,
+        ),
+    }
 }
 
 /// Write one chunk (or shard) of an array, encoding it on one thread.

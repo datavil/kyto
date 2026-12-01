@@ -10,12 +10,31 @@ use zarrs::storage::{ReadableStorageTraits, StoreKey};
 
 use crate::zarr_arrays::store_io;
 
-/// The `format_version` this kyto writes (format.md §3).
-pub const FORMAT_VERSION: &str = "0.1";
+/// The `format_version` this kyto writes (format.md §3). 0.2 (task 10.4) stores a
+/// layer's `indices` as `uint16` when the gene blocks are at most 65,536 wide (§4.2).
+pub const FORMAT_VERSION: &str = "0.2";
+
+/// The first `format_version`: every layer's `indices` are `uint32` (format.md §4.2).
+pub const FORMAT_VERSION_0_1: &str = "0.1";
 
 /// The `format_version`s this kyto reads. While MAJOR is 0 a reader accepts exactly
 /// the versions it implements (format.md §11).
-pub const SUPPORTED_FORMAT_VERSIONS: &[&str] = &[FORMAT_VERSION];
+pub const SUPPORTED_FORMAT_VERSIONS: &[&str] = &[FORMAT_VERSION_0_1, FORMAT_VERSION];
+
+/// Widest gene block whose local indices a 0.2 layer stores as `uint16` (format.md
+/// §4.2): local indices run from 0 to `G - 1`.
+pub const MAX_U16_GENE_BLOCK_SIZE: u64 = 1 << 16;
+
+/// The dtype of a layer's `indices` in a store of `format_version` `version` whose
+/// gene blocks are `gene_block_size` wide (format.md §4.2): `uint16` from 0.2 on when
+/// every local index fits, else `uint32`.
+pub(crate) fn index_dtype(version: &str, gene_block_size: u64) -> zarrs::array::DataType {
+    if version != FORMAT_VERSION_0_1 && gene_block_size <= MAX_U16_GENE_BLOCK_SIZE {
+        zarrs::array::DataType::UInt16
+    } else {
+        zarrs::array::DataType::UInt32
+    }
+}
 
 /// Check that `storage` holds a kyto store of a supported `format_version`.
 ///

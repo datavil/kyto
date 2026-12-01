@@ -1,4 +1,4 @@
-# kyto store format, v0 (`format_version` "0.1")
+# kyto store format, v0 (`format_version` "0.2")
 
 Status: v0, task 2.1. This document is the contract between every kyto writer and
 reader. Cite it by section number, for example `format.md §4.3`. Section numbers are
@@ -62,7 +62,7 @@ are registered by the task that implements the check, not by this spec.
       zarr.json
       indptr/                uint32 [n_cell_blocks, n_gene_blocks, C + 1]
       tile_offsets/          uint64 [n_tiles + 1]
-      indices/               uint32 [nnz]
+      indices/               uint16 or uint32 [nnz] (§4.2)
       data/                  float32 or uint32 [nnz]
   embeddings/                Zarr group                                        required
     zarr.json
@@ -112,14 +112,15 @@ The root `zarr.json` is a Zarr v3 group whose attributes carry the version under
   "node_type": "group",
   "attributes": {
     "kyto": {
-      "format_version": "0.1"
+      "format_version": "0.2"
     }
   }
 }
 ```
 
 - `format_version` is a string `"MAJOR.MINOR"`, both parts decimal integers without
-  leading zeros. This document defines `"0.1"`. Compatibility rules are in §11.
+  leading zeros. This document defines `"0.2"` and, where they differ, `"0.1"`
+  (§11.1). Compatibility rules are in §11.
 - A directory is a kyto store only if the root `zarr.json` exists and has
   `attributes.kyto.format_version`. Writers write the root `zarr.json` **last** (§10.2),
   so it doubles as the commit marker.
@@ -147,8 +148,39 @@ shape and the same tiling, so tiles of two layers line up.
   input arrives in other batch sizes re-blocks it (§10.2).
 
 **Defaults.** The format has no default tile sizes; any valid `C` and `G` are
-readable. Writer defaults are set by task 10.4, which records them and its benchmark
-table here.
+readable. kyto's writers use `C = 4096` and `G = 1024`, with `K = 65,536`,
+`S = 1,048,576` and zstd level 3 (§4.4), chosen by task 10.4 (Dec 1, 2026).
+
+The study converted the same data into each candidate store. 50k cells x 20,000 genes,
+7% nonzero, Apple M4, 10 cores. Arms were timed interleaved, 5 rounds each. Ratios are
+to the chosen default; below 1 is faster. Full tables, 200k cells and method:
+`performance.md`, "Tile size study".
+
+| `C` x `G`, `K`, level | One store pass, 1 / 10 threads | QC to PCA, 1 / 10 | `rank_genes_groups`, 1 / 10 | 1 gene / 20 genes read, 1 thread | Store size |
+| --- | --- | --- | --- | --- | --- |
+| **4096 x 1024, 64 Ki, 3** | 0.721 / 0.205 s | 3.48 / 1.12 s | 0.093 / 0.038 s | 0.035 / 0.590 s | 117 MB |
+| 1024 x 1024 | 1.03 / 1.06 | 1.00 / 0.98 | 1.13 / 1.34 | 1.51 / 1.06 | 117 MB |
+| 2048 x 1024 | 1.02 / 0.99 | 1.01 / 0.97 | 1.05 / 1.06 | 1.17 / 1.02 | 117 MB |
+| 8192 x 1024 | 1.00 / 1.01 | 1.00 / 1.01 | 0.99 / 0.94 | 0.93 / 1.00 | 117 MB |
+| 16384 x 1024 | 1.02 / 1.07 | 1.02 / 1.09 | 0.97 / 0.91 | 0.97 / 0.99 | 117 MB |
+| 4096 x 256, 16 Ki | 1.29 / 1.44 | 1.06 / 1.07 | 1.31 / 1.36 | 0.36 / 0.38 | 115 MB |
+| 4096 x 512, 32 Ki | 1.10 / 1.14 | 1.02 / 1.03 | 1.06 / 1.09 | 0.53 / 0.67 | 115 MB |
+| 4096 x 2048 | 0.96 / 0.92 | 0.99 / 0.99 | 0.96 / 0.95 | 1.93 / 0.99 | 122 MB |
+| 4096 x 4096 | 0.91 / 0.88 | 0.98 / 0.98 | 0.95 / 0.97 | 3.83 / 1.01 | 128 MB |
+| `K` 16 Ki | 1.04 / 1.04 | 1.01 / 1.00 | 1.13 / 1.10 | 1.08 / 1.05 | 119 MB |
+| `K` 256 Ki | 0.99 / 1.00 | 1.00 / 1.00 | 1.13 / 1.16 | 1.33 / 0.99 | 113 MB |
+| level 6 | 0.86 / 0.91 | 0.97 / 0.98 | 0.92 / 0.94 | 0.83 / 0.83 | 102 MB |
+| level 9 | 0.82 / 0.89 | 1.00 / 0.98 | 0.88 / 0.95 | 0.79 / 0.78 | 99 MB |
+
+- Peak memory follows `C`. On 1 thread a store pass peaks at 155, 212, 354, 731 and
+  1,020 MB for `C` = 1,024 to 16,384. `G`, `K` and the level barely move it.
+- Smaller `G` pays only when a gene selection limits the read; the lookups above
+  push it into the tile reader. The executor reads whole layers until plan task 12.14
+  pushes gene selections into the scan, which will revisit `G`.
+- Higher zstd levels read faster but write much slower: writing a workflow's output on
+  1 thread takes 1.9x as long at level 6 and 3.8x at level 9.
+- Format 0.2's `uint16` `indices` (§4.2) were measured on top of this choice (task
+  10.4).
 
 ### 4.2 Arrays of a layer
 
@@ -159,12 +191,16 @@ Layer `<layer>` is a Zarr group `layers/<layer>/` with attributes
 | --- | --- | --- | --- | --- |
 | `indptr` | `[n_cell_blocks, n_gene_blocks, C + 1]` | `uint32` | `["cell_block", "gene_block", "row"]` | Per-tile row pointers, local to the tile (§4.3) |
 | `tile_offsets` | `[n_tiles + 1]` | `uint64` | `["tile"]` | Start of tile `t` in `indices` and `data` |
-| `indices` | `[nnz]` | `uint32` | `["entry"]` | Gene index local to the gene block |
+| `indices` | `[nnz]` | `uint16` if `G <= 65536`, else `uint32` (0.1: always `uint32`) | `["entry"]` | Gene index local to the gene block |
 | `data` | `[nnz]` | `float32` or `uint32` | `["entry"]` | Stored values |
 
 - The value dtype of a layer is the dtype of its `data` array: `float32` or `uint32`,
   matching the CellBlock (plan 5.1). No other dtype is valid in v0. `schema.json`
   repeats it (§8) and the two MUST agree.
+- The `indices` dtype is fixed by `format_version` and `G`. From 0.2 it is `uint16`
+  when `G <= 65536` (every local index fits), else `uint32`. In 0.1 it is always
+  `uint32`. A reader MUST reject any other dtype. Readers widen `indices` to the
+  CellBlock's `u32` (plan 5.1).
 - `fill_value` is `0` for all four arrays.
 - `nnz` is the layer's total stored entries; `tile_offsets[n_tiles] == nnz`.
 
@@ -204,7 +240,10 @@ Zarr v3 `sharding_indexed` codec; `tile_offsets` does not.
 
 - `K` (`nnz_chunk_size`) and `S` (`nnz_shard_size`) are writer parameters with
   `1 <= K`, `S` a multiple of `K`, and the same values for `indices` and `data` of one
-  layer. Readers take them from `zarr.json`. Their defaults come from 10.4.
+  layer. Readers take them from `zarr.json`. kyto's writers default to `K = 65,536`
+  and `S = 1,048,576` (10.4, §4.1): a default tile holds about 300,000 entries at 7%
+  density, so `K` sits well below a tile and a tile read decodes few neighbouring
+  entries.
 - Codec chain of a sharded array:
 
   ```json
@@ -226,7 +265,8 @@ Zarr v3 `sharding_indexed` codec; `tile_offsets` does not.
   ```
 
   `tile_offsets` uses `[bytes(little), zstd(L)]` directly. The zstd level `L` is a
-  writer parameter recorded in each `zarr.json`.
+  writer parameter recorded in each `zarr.json`. kyto's writers default to 3 (10.4,
+  §4.1).
 - Writers MUST NOT store a chunk or inner chunk whose values all equal the fill value
   (Zarr reads a missing chunk as fill values). This keeps empty tiles free and makes
   stores byte-reproducible (§10.3). Readers MUST treat a missing chunk as all fill
@@ -251,7 +291,7 @@ them.
 | `n_genes` | `<= 2^32 - 1` | global gene index (`u32` in CellBlock `indices`, 5.1) |
 | `n_cells` | `<= 2^32 - 1` | graph `indices` (`u32`, §7) and Polars' default row index (`u32`) |
 | layer or graph `nnz` | `<= 2^63 - 1` | `tile_offsets` and graph `indptr` are `u64`; the `i64` bound keeps NumPy, Arrow and SciPy interop safe |
-| local gene index | `< width(g) <= G` | fits `u32` because `G <= 2^32 - 1` |
+| local gene index | `< width(g) <= G` | fits `u32` because `G <= 2^32 - 1`, and `u16` when `G <= 2^16` (§4.2) |
 | one `indptr` shard | `max(1, n_gene_blocks) * (C + 1) * 4 <= 2^31` bytes | the writer buffers one shard per cell block; also caps tiny `G` with large `C` |
 | `K`, `S` (entries) | `K * 4 <= 2^31` and `S * 4 <= 2^31` bytes | one inner chunk and one shard are buffered whole |
 | embedding chunk | `C * width * itemsize <= 2^31` bytes (cells; `G` for genes) | one chunk is buffered whole |
@@ -596,6 +636,17 @@ thread and at one thread per core, in both sinks (local gate and CI).
   reads any `1.x`. For `x > m` it ignores members and JSON keys it does not know. It
   rejects a different major.
 - Readers never modify a store, so reading never upgrades a version.
+
+### 11.1 Version history
+
+| Version | Change | Written by | Read by |
+| --- | --- | --- | --- |
+| 0.1 | First version (task 2.1) | kyto before task 10.4 | every kyto 0.1.x |
+| 0.2 | A layer's `indices` are `uint16` when `G <= 65536` (§4.2), a new allowed dtype, so a minor bump. Everything else as 0.1. | kyto from task 10.4 (Dec 1, 2026) | kyto from task 10.4 |
+
+kyto from task 10.4 reads 0.1 and 0.2 and writes 0.2. A 0.1 store is read as it is
+and never rewritten. `tests/fixtures/stores/format_0_1` holds a store written by the
+0.1 writer, and tests check that it reads as its source converted today does.
 
 ## 12. Differences from anndata's on-disk Zarr format
 

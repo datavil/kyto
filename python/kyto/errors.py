@@ -410,7 +410,7 @@ class FormatVersionError(KytoError, ValueError):
 
     Examples
     --------
-    >>> error = FormatVersionError("KY-E115", store="pbmc.kyto", found="0.2", supported=["0.1"])
+    >>> error = FormatVersionError("KY-E115", store="pbmc.kyto", found="0.3", supported=["0.1", "0.2"])
     >>> error.code
     'KY-E115'
     >>> isinstance(error, ValueError)

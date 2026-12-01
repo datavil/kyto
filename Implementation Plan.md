@@ -162,11 +162,8 @@ Done (9.1, 9.2, 9.5, 9.6, 9.8, 9.9, 9.10): see [Implementation Plan - Done.md](I
 
 Goal: correctness and speed are measured on every PR, and 1.0 ships as wheels with a migration guide. 10.1–10.3 start with M1 and grow with each milestone.
 
-Done (10.1, 10.2, 10.3, 10.5, 10.7, 10.8): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#10-testing-benchmarks-docs-release).
+Done (10.1, 10.2, 10.3, 10.4, 10.5, 10.7, 10.8): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#10-testing-benchmarks-docs-release).
 
-- [ ] **10.4 Tile size study.** Benchmark cell-block × gene-block sizes for cell scans, gene lookups and PCA; set the 2.2 defaults from the results.
-  - Depends: 2.4, 10.3, 5.12, 5.13
-  - Done when: the chosen defaults and the benchmark table are in `docs/format.md`.
 - [ ] **10.6 Release.** abi3 wheels via maturin, PyPI trusted publishing, semantic versioning, and a stated policy for reading older `format_version` stores.
   - Depends: 1.4, 10.5
   - Done when: `pip install kyto` works on Linux, macOS and Windows from a tagged release.
@@ -194,7 +191,7 @@ M4 can start 9.1 and 9.2 right after M2, but 9.3 and 9.4 wait for CPU PCA and ne
 | M3 Full analysis | 2.9, 5.12–5.15, 6.4–6.10, 6.12, 6.16–6.17, 7.8, 8.4–8.7, 10.7 |
 | M4 GPU backend | 9.1–9.2, 9.5–9.6, 9.8–9.10 |
 | M5 1.0 release | 2.7–2.8, 6.11, 10.5–10.6 |
-| M6 Optimization | 12.1, 12.4–12.13 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
+| M6 Optimization | 12.1, 12.4–12.14 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
 | M7 Best-practice features | 6.20–6.27 (from feature-gaps.md, added Dec 1, 2026) |
 | Later: other platforms | 9.3, 9.4, 9.7, 9.11 (NVIDIA and GPU CI) |
 
@@ -213,3 +210,6 @@ Tasks 12.4–12.10 are the ranked list from 12.1's first pass (`performance.md`)
 - [ ] **12.13 PCA's held input resident on Metal (possible later task, not scheduled).** 12.7's option C (`performance.md`, "The Metal paths (task 12.7)"): upload PCA's held CSR and its CSC once per run instead of per fold and pass, one launch per leaf, sums kept on the device, tiled kernels. Today each fold builds a host CSC copy and uploads it (at 50k: 65 ms build, 32 ms upload, 34 ms kernel, against about 16 ms for the CPU's whole product). Expected: a clear win on one thread only (2.9 s to perhaps 1.2 s), about even on 10; since `auto` cannot depend on the thread count (R11), it would serve only `device="metal"`. Costs a device copy of the held input on unified memory, about +200 to 400 MB peak RSS at 50k and +1 to 1.5 GB at 200k, against the memory goal. (added Nov 30, 2026, from 12.7; the maestro: "C stays out; note it in the plan as a possible later task")
   - Depends: 12.7, 12.10 (the store read and CPU preprocessing it shares)
   - Done when: as 12.4, with `auto` re-measured against the CPU at 50k (1, 4, 10 threads) and 200k (10 threads), and the PCA parity tolerances unchanged.
+- [ ] **12.14 Gene selections reach the store read.** The executor reads every gene block of a layer (`block_stream.rs` passes `AxisSelection::All` to the tile reader), and projection pushdown keeps members (layers, columns), not genes. So `pull_genes`, `pull(gene_expression(...))` and `select_genes` followed by a terminal decode the whole layer: one gene at 50k takes about 0.6 s on 1 thread, as long as a full pass, where the tile reader with the selection pushed in takes 0.035 s. Push a `select_genes` (and the genes a gene-expression pull reads) into the scan's read as an `AxisSelection` of genes, keeping blocks, bits and `explain()` honest (the scan line shows the genes read). Then re-run 10.4's lookup measurements through the Python API and decide `G`: in 10.4's study `G = 512` read lookups 0.5x to 0.7x as long and made full passes and `rank_genes_groups` 6 to 15% slower (`performance.md`, "Tile size study"). (added Dec 1, 2026, from 10.4; approved by the user with 10.4's proposal)
+  - Depends: 10.4
+  - Done when: `pull_genes` of 1 and 20 genes at 50k reads only their gene blocks (counted tile reads, as `tile_reader.rs`'s tests count them) and is within 1.2x of the tile reader's own lookup; outputs bit-identical at 1, 4 and 10 threads; `G` decided from the re-run, recorded in `docs/format.md` §4.1 and `performance.md`.

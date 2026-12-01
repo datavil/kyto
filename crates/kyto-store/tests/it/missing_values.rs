@@ -49,7 +49,10 @@ fn reader<T: LayerValue>(dir: &Path, matrix: &CsrMatrix<T>) -> LayerReader<Files
     write_layer(dir, LAYER, matrix, TILING, &LayerWriteOptions::default()).unwrap();
     std::fs::write(
         dir.join("zarr.json"),
-        r#"{"zarr_format":3,"node_type":"group","attributes":{"kyto":{"format_version":"0.1"}}}"#,
+        format!(
+            r#"{{"zarr_format":3,"node_type":"group","attributes":{{"kyto":{{"format_version":"{}"}}}}}}"#,
+            kyto_store::FORMAT_VERSION
+        ),
     )
     .unwrap();
     let grid = TileGrid::new(matrix.n_cells, matrix.n_genes, TILING).unwrap();

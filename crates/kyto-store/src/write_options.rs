@@ -1,17 +1,18 @@
 //! Writer parameters of one layer's entry arrays (format.md §4.4).
 //!
 //! Does: hold `nnz_chunk_size` (`K`), `nnz_shard_size` (`S`) and the zstd level, with
-//! provisional defaults, and check them against format.md §4.4 and §4.5.
+//! the defaults task 10.4 benchmarked, and check them against format.md §4.4 and §4.5.
 //! Does not: hold the tile sizes (see `tiling`), which are per store, not per layer.
 
 use kyto_error::KytoError;
 
-/// Provisional default `nnz_chunk_size` (`K`): 64 Ki entries, 256 KiB per inner chunk.
-/// Task 10.4 sets the real default relative to typical tile nnz (format.md §4.4).
+/// Default `nnz_chunk_size` (`K`): 64 Ki entries, well below a default tile's nnz (about
+/// 300,000 at 7% density); 16 Ki and 256 Ki were slower (task 10.4, format.md §4.1).
 pub const DEFAULT_NNZ_CHUNK_SIZE: u64 = 1 << 16;
-/// Provisional default `nnz_shard_size` (`S`): 16 inner chunks, 4 MiB per shard.
+/// Default `nnz_shard_size` (`S`): 16 inner chunks (task 10.4).
 pub const DEFAULT_NNZ_SHARD_SIZE: u64 = 1 << 20;
-/// Provisional default zstd level.
+/// Default zstd level. Levels 6 and 9 read 10 to 18% faster but write 1.9x and 3.8x
+/// slower on one thread (task 10.4, format.md §4.1).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 /// Largest `K` or `S` in entries: one buffered chunk or shard of 4-byte values is at

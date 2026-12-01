@@ -12,15 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema_column::ColumnSchema;
 
-/// Provisional default `cell_block_size` (`C`). Task 10.4 sets the real default.
+/// Default `cell_block_size` (`C`), chosen by task 10.4's benchmark (format.md §4.1).
 pub const DEFAULT_CELL_BLOCK_SIZE: u64 = 4096;
-/// Provisional default `gene_block_size` (`G`). Task 10.4 sets the real default.
+/// Default `gene_block_size` (`G`), chosen by task 10.4's benchmark (format.md §4.1).
 pub const DEFAULT_GENE_BLOCK_SIZE: u64 = 1024;
 
 /// The tile sizes of a store: `C` cells by `G` genes per tile (format.md §4.1).
 ///
 /// The same for every layer of a store; recorded in `schema.json` `tiling` (§8).
-/// [`Tiling::default`] gives provisional sizes until task 10.4 benchmarks them.
+/// [`Tiling::default`] gives the sizes task 10.4 benchmarked and chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tiling {

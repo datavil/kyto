@@ -17,6 +17,7 @@ mod import_parity;
 mod layer_format;
 mod members;
 mod missing_values;
+mod older_formats;
 mod remote_storage;
 mod round_trip;
 mod store_writer;

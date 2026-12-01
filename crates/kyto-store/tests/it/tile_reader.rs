@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::backends::{Backend, Storage, backends, storage};
 use kyto_store::{
-    AxisSelection, BlockBuffers, CellBlockParts, CellData, CellValues, CsrMatrix, LayerReader,
-    LayerValue, LayerWriteOptions, SelectedBlock, TileGrid, Tiling, ValueDtype, read_layer,
-    write_layer,
+    AxisSelection, BlockBuffers, CellBlockParts, CellData, CellValues, CsrMatrix, FORMAT_VERSION,
+    LayerReader, LayerValue, LayerWriteOptions, SelectedBlock, TileGrid, Tiling, ValueDtype,
+    read_layer, write_layer,
 };
 use proptest::prelude::*;
 use zarrs::filesystem::FilesystemStore;
@@ -82,7 +82,8 @@ fn root_json(version: &str) -> String {
     )
 }
 
-/// Write `matrix` as layer `x` of a new store with a v0.1 root `zarr.json`.
+/// Write `matrix` as layer `x` of a new store with a root `zarr.json` of this kyto's
+/// `FORMAT_VERSION`.
 fn write_store<T: LayerValue>(
     dir: &Path,
     matrix: &CsrMatrix<T>,
@@ -90,7 +91,7 @@ fn write_store<T: LayerValue>(
     options: &LayerWriteOptions,
 ) {
     write_layer(dir, LAYER, matrix, tiling, options).unwrap();
-    std::fs::write(dir.join("zarr.json"), root_json("0.1")).unwrap();
+    std::fs::write(dir.join("zarr.json"), root_json(FORMAT_VERSION)).unwrap();
 }
 
 /// A dense `n_cells x n_genes` matrix with value `1 + i * n_genes + j` (no zeros), so
@@ -666,18 +667,29 @@ fn open_checks_format_version_and_layer() {
                 .to_string()
                 .contains("not valid JSON")
         );
-        for version in ["0.2", "1.0", "0.10", ""] {
+        for version in ["0.3", "1.0", "0.10", ""] {
             std::fs::write(&root, root_json(version)).unwrap();
             let error = error_of(try_open(LAYER));
             assert_eq!(error.code(), "KY-E115", "{version}");
             assert!(
                 error.to_string().contains(&format!(
-                    "has format_version '{version}', but this kyto reads only '0.1'"
+                    "has format_version '{version}', but this kyto reads only '0.1', '0.2'"
                 )),
                 "{error}"
             );
         }
+        // A 0.1 store stores uint32 indices (format.md §4.2): this layer's uint16 ones
+        // are refused under a 0.1 root.
         std::fs::write(&root, root_json("0.1")).unwrap();
+        let error = error_of(try_open(LAYER));
+        assert_eq!(error.code(), "KY-E107");
+        assert!(
+            error
+                .to_string()
+                .contains("array indices has dtype uint16, not uint32 (format_version 0.1"),
+            "{error}"
+        );
+        std::fs::write(&root, root_json("0.2")).unwrap();
         try_open(LAYER).unwrap();
         assert_eq!(error_of(try_open("y")).code(), "KY-E109");
         assert_eq!(error_of(try_open("a/b")).code(), "KY-E102");

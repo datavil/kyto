@@ -12,7 +12,7 @@ workflow refuses a tag without that section, `scripts/release_version.py`).
 
 ## [Unreleased]
 
-The first release, 0.1.0. Store format: writes `format_version` "0.1", reads "0.1".
+The first release, 0.1.0. Store format: writes `format_version` "0.2", reads "0.1", "0.2".
 Wheels: abi3 for CPython 3.10 and later on Linux (x86_64, aarch64), macOS (x86_64,
 arm64) and Windows (x86_64, ARM64); the GPU features are not in the wheels.
 
@@ -22,6 +22,10 @@ arm64) and Windows (x86_64, ARM64); the GPU features are not in the wheels.
   importers for `.h5ad`, 10x `.h5` and Matrix Market (`kyto.convert`), `.h5ad`
   export (`sink_h5ad`), and `kyto.concat` for samples. The Rust reader also reads
   stores over S3, GCS and HTTP; `kyto.scan` does not take URLs yet.
+- Store format 0.2: a layer's gene indices are stored as 16-bit integers when the gene
+  blocks are at most 65,536 wide. Reads decode faster and stores are smaller. Stores of
+  format 0.1 still read. Tile defaults (4,096 cells x 1,024 genes) were benchmarked
+  and kept (`docs/format.md` §4.1, §11.1).
 - A lazy plan: `kyto.scan` returns an `Atlas` whose chained methods build a typed,
   validated plan; `explain()`, `estimate()`, `schema()`, `peek()` and `features()`
   inspect it without reading the matrix; plans round-trip as JSON (`to_json`,

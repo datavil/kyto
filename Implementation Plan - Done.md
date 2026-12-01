@@ -566,6 +566,17 @@ Goal: an agent can inspect data, write a pipeline, check it and fix its own mist
   - Not pytest-benchmark: it times a callable in one process, so no per-step numbers from fresh processes, no peak RSS, no scanpy column, and its compare checks time only. The suite reuses 10.8's scripts; criterion stays for the Rust kernels.
   - Finding (scanpy warm-up): a 6,000-cell warm-up (10.8's) left part of pynndescent uncompiled at 10k cells: the timed neighbours took 46.8 s, against 0.28 s after a warm-up on all 10,000 cells. The suite warms scanpy up on the whole dataset. 10.8's 50k scanpy neighbours (9.8 s) may include compilation, so kyto's neighbours ratio there may look too good: re-measure it with the suite (`--sizes 50k --threads 1,4,10`) in 12.1 before quoting it (`memory/workflow_benchmark.md`).
   - Bug hunt: (1) the check passed when it compared nothing (keys only on one side were dropped): baseline numbers missing from what ran now fail; (2) negative step differences in the baseline failed on noise: compare through-step times; (3) `--update-baseline` of a partial run silently shrank the baseline: refused; (4) an interrupted convert left a store taken as cached: temporary name and rename; (5) criterion results from a relative or configured target dir were missed: `cargo metadata`; (6) a bad `--threads` or a corrupt baseline exited 1 (the regression code): usage errors; (7) rapids' GPU pool peak included the warm-up: freed after it.
+- [x] **10.4 Tile size study.** Benchmark cell-block × gene-block sizes for cell scans, gene lookups and PCA; set the 2.2 defaults from the results.
+  - Depends: 2.4, 10.3, 5.12, 5.13
+  - Done when: the chosen defaults and the benchmark table are in `docs/format.md`.
+  - Done (Dec 1, 2026, in M6 with 12.10's option F and 12.7's option D). 16 stores were measured at 50k and 5 at 200k, interleaved (`crates/kyto-store/examples/tile_study.rs`). `4096 x 1024` tiles, `K = 64 Ki`, `S = 1 Mi` and zstd level 3 were kept as the measured best for scans, PCA and `rank_genes_groups`. The table is in `docs/format.md` §4.1. Higher levels read faster but write 1.9x to 3.8x slower on 1 thread, and byte shuffle does not pay. The user approved "A+B": store format 0.2 keeps a layer's `indices` as `uint16` when `G <= 65,536` (§4.2, §11.1), and 0.1 stores still read (a real 0.1 fixture, `tests/fixtures/stores/format_0_1`). Results:
+    - a store pass is 0.89x on 1 thread and 0.87x to 0.93x on 4 and 10;
+    - `rank_genes_groups` t-test on 1 thread is 0.082 s, closing 12.9's 0.090 s target;
+    - sinks and convert are up to 0.85x;
+    - stores are 10% smaller;
+    - outputs are bit-identical at 1, 4 and 10 threads.
+
+    Gene selections never reach the store read today: `pull_genes` decodes the whole layer. The fix, and the choice of `G` after it, is task 12.14. `performance.md`, "Tile size study".
 - [x] **10.5 Docs site.** mkdocs-material with mkdocstrings (NumPy style), a design-rules page (R1–R12), an error-code page from 8.1, and the AnnData → kyto migration table.
   - Depends: 7.6, 8.1
   - Done when: docs build in CI with zero warnings.

@@ -2690,6 +2690,239 @@ copy benchmark: 266 -> 261 MB (1 thread), 324 -> 231 MB (10 threads).
 interleaved rounds, page cache warm): pre-12.8 export 0.052 s, streamed (chunked) 0.061
 s, a file anndata wrote itself 0.071 s. Not notably slower.
 
+## Tile size study (task 10.4, with 12.10's option F and 12.7's option D)
+
+### Measurements (phase 1, Dec 1, 2026)
+
+**Method.** Each candidate is a store converted from the same `.h5ad` with
+`crates/kyto-store/examples/tile_study.rs convert` (any `C`, `G`, `K`, `S`, zstd level). The
+`4096 x 1024, K 64 Ki, S 1 Mi, level 3` store is byte-identical to 12.1's 50k store and
+12.7's 200k store. All of a group's stores are arms of one interleaved run
+(`scratch/drive.py`, after `interleave.py`: the bench lock, arms rotated round by round, 5
+rounds, CPU time from `wait4`, runs dropped on a load swing above 3). No run was dropped.
+1-minute load: 2.5 to 9.6 (50k), 2.6 to 6.2 (200k). The release build is `514becb`.
+Ratios are to the current default (first row). Seconds are what each child reports for its
+timed call. Raw runs and scripts: `kyto-10-4/{runs,scratch}` on the ZKT7 volume.
+
+Workloads:
+- `qc_filter`: one store pass (`kyto_steps.py --child qc_filter`).
+- `pca`: the QC-to-PCA prefix (one store read, then 12.10's held store).
+- `lookup`: 1 or 20 genes, spread over the table, read through the tile reader with the
+  gene selection pushed into the read (`tile_study lookup`).
+- `rank`: `rank_genes_groups` t-test on the workflow's output, re-tiled the same way
+  (`log1p`, 2,000 genes).
+
+**Gene lookups through the executor read every gene block.** `pull_genes`,
+`gene_expression` and `select_genes` followed by a pull all take about 0.6 s at 50k on 1
+thread, the same as a full `qc_filter` pass. The executor always reads
+`AxisSelection::All` (`block_stream.rs`). Projection pushdown keeps members (layers and
+columns), not genes, and no rule moves a `select_genes` into the scan. So `G` changes no
+Python workload's read volume today. The lookup rows below are what a gene-selection
+pushdown would give (a follow-up, not part of 10.4).
+
+50k cells (49,888 after QC), wall seconds of the timed call, ratio to the default:
+
+| Store (`C`, `G`, `K`, level) | `qc_filter` 1 / 4 / 10 thr | `pca` prefix 1 / 4 / 10 | lookup 1 gene, 1 thr | lookup 20 genes, 1 / 10 | rank t-test 1 / 4 / 10 | size |
+|---|---|---|---|---|---|---|
+| **4096, 1024, 64 Ki, 3 (today)** | 0.721 / 0.271 / 0.205 s | 3.480 / 1.413 / 1.121 s | 0.035 s | 0.590 / 0.112 s | 0.093 / 0.042 / 0.038 s | 117 MB |
+| 1024, 1024, 64 Ki, 3 | 1.03 / 1.04 / 1.06 | 1.00 / 0.98 / 0.98 | 1.51 | 1.06 / 1.11 | 1.13 / 1.13 / 1.34 | 117 MB |
+| 2048, 1024, 64 Ki, 3 | 1.02 / 0.98 / 0.99 | 1.01 / 0.99 / 0.97 | 1.17 | 1.02 / 0.98 | 1.05 / 1.06 / 1.06 | 117 MB |
+| 8192, 1024, 64 Ki, 3 | 1.00 / 1.02 / 1.01 | 1.00 / 1.02 / 1.01 | 0.93 | 1.00 / 1.01 | 0.99 / 0.98 / 0.94 | 117 MB |
+| 16384, 1024, 64 Ki, 3 | 1.02 / 1.10 / 1.07 | 1.02 / 1.08 / 1.09 | 0.97 | 0.99 / 1.17 | 0.97 / 1.01 / 0.91 | 117 MB |
+| 4096, 256, 16 Ki, 3 | 1.29 / 1.40 / 1.44 | 1.06 / 1.08 / 1.07 | **0.36** | **0.38 / 0.46** | 1.31 / 1.33 / 1.36 | 115 MB |
+| 4096, 256, 64 Ki, 3 | 1.25 / 1.36 / 1.42 | 1.05 / 1.09 / 1.08 | 0.41 | 0.46 / 0.47 | 1.23 / 1.30 / 1.32 | 114 MB |
+| 4096, 512, 32 Ki, 3 | 1.10 / 1.09 / 1.14 | 1.02 / 1.03 / 1.03 | 0.53 | 0.67 / 0.68 | 1.06 / 1.13 / 1.09 | 115 MB |
+| 4096, 512, 64 Ki, 3 | 1.10 / 1.15 / 1.12 | 1.02 / 1.03 / 1.02 | 0.57 | 0.72 / 0.74 | 1.30 / 1.10 / 1.09 | 114 MB |
+| 4096, 2048, 64 Ki, 3 | 0.96 / 0.94 / 0.92 | 0.99 / 0.99 / 0.99 | 1.93 | 0.99 / 0.96 | 0.96 / 0.94 / 0.95 | 122 MB |
+| 4096, 4096, 64 Ki, 3 | 0.91 / 0.88 / 0.88 | 0.98 / 0.98 / 0.98 | 3.83 | 1.01 / 0.99 | 0.95 / 0.94 / 0.97 | 128 MB |
+| 4096, 1024, 16 Ki, 3 | 1.04 / 1.02 / 1.04 | 1.01 / 1.01 / 1.00 | 1.08 | 1.05 / 1.05 | 1.13 / 1.05 / 1.10 | 119 MB |
+| 4096, 1024, 256 Ki, 3 | 0.99 / 0.99 / 1.00 | 1.00 / 1.01 / 1.00 | 1.33 | 0.99 / 1.03 | 1.13 / 1.13 / 1.16 | 113 MB |
+| 4096, 1024, 64 Ki, 1 | 0.99 / 0.98 / 0.99 | 1.00 / 1.00 / 1.00 | 0.99 | 0.99 / 0.98 | 1.06 / 0.98 / 0.99 | 119 MB |
+| 4096, 1024, 64 Ki, 6 | 0.86 / 0.90 / 0.91 | 0.97 / 0.98 / 0.98 | 0.83 | 0.83 / 0.87 | 0.92 / 0.91 / 0.94 | 102 MB |
+| 4096, 1024, 64 Ki, 9 | **0.82 / 0.87 / 0.89** | 1.00 / 0.98 / 0.98 | 0.79 | 0.78 / 0.85 | **0.88** / 0.91 / 0.95 | 99 MB |
+
+Peak RSS follows `C`. At 1 thread, `qc_filter` takes 155 / 212 / 354 / 731 / 1,020 MB for
+`C` = 1,024 to 16,384, and the `pca` prefix takes 876 / 974 / 1,094 / 1,430 / 1,786 MB. `G`,
+`K` and the level barely move it.
+
+200k cells (12.7's data), the default and the four candidates kept from 50k:
+
+| Store | convert 10 thr | `qc_filter` 1 / 4 / 10 | `pca` prefix 1 / 4 / 10 | lookup 1 gene / 20 genes, 1 thr | lookup 20, 10 thr | size |
+|---|---|---|---|---|---|---|
+| **4096, 1024, 64 Ki, 3 (today)** | 4.42 s | 3.785 / 0.976 / 0.719 s | 13.86 / 5.73 / 4.26 s | 0.134 / 2.359 s | 0.407 s | 465 MB |
+| 2048, 1024, 64 Ki, 3 | 1.02 | 1.06 / 1.03 / 1.02 | 1.00 / 1.00 / 0.96 | 1.16 / 1.03 | 1.05 | 466 MB |
+| 4096, 512, 32 Ki, 3 | 0.99 | 1.07 / 1.09 / 1.08 | 1.02 / 1.01 / 1.04 | 0.50 / 0.66 | 0.73 | 456 MB |
+| 4096, 1024, 64 Ki, 6 | 1.39 | 0.89 / 0.89 / 0.92 | 0.97 / 0.98 / 1.02 | 0.83 / 0.83 | 0.86 | 406 MB |
+| 4096, 1024, 64 Ki, 9 | 2.10 | 0.85 / 0.87 / 0.89 | 0.96 / 0.97 / 0.99 | 0.78 / 0.78 | 0.83 | 395 MB |
+
+**What the zstd level costs on the write side** (the same interleaving). "Output" is the
+workflow's output (`counts`, `normalized` and `log1p` over 2,000 genes, 49,888 cells),
+written as a sink writes it. "Convert" is the 50k `.h5ad`. Seconds at level 3, then the
+ratios at levels 6 and 9:
+
+| Write | 1 thread: L3, L6, L9 | 10 threads: L3, L6, L9 |
+|---|---|---|
+| output (a sink's work) | 0.846 s, 1.89x, 3.80x | 0.424 s, 1.30x, 1.86x |
+| convert, 50k | 2.09 s, 2.01x, 4.56x | 1.19 s, 1.31x, 2.01x |
+
+**Index width, byte shuffle and row deltas (12.10's option F)**, encoded in memory by
+`tile_study codec`. Each row times the decode of every 64 Ki-entry inner chunk on one
+thread (best of 5). Size is the zstd output. 50k `counts` (71.2 million entries) and the
+output's `log1p` (8.7 million):
+
+| Layer | Array, encoding | L3: MB, decode s | L9: MB, decode s |
+|---|---|---|---|
+| `counts` | `indices` `u32` (today) | 84.0, 0.173 | 72.4, 0.127 |
+| `counts` | `indices` `u32` + byte shuffle | 71.6, 0.171 | 67.8, 0.154 |
+| `counts` | `indices` `u16` | 71.5, **0.107** | 66.7, 0.106 |
+| `counts` | `indices` `u16`, row deltas + shuffle | 46.7, 0.086 (+ a prefix sum per row) | 47.8, 0.112 |
+| `counts` | `data` `f32` (today) | 34.4, 0.187 | 27.6, 0.106 |
+| `counts` | `data` `f32` + byte shuffle | 32.4, 0.211 | 29.1, 0.186 |
+| `log1p` | `indices` `u32` (today) | 10.8, 0.021 | 9.3, 0.016 |
+| `log1p` | `indices` `u16` | 9.3, **0.013** | 8.7, 0.013 |
+| `log1p` | `data` `f32` (today) | 6.4, 0.026 | 6.0, 0.021 |
+| `log1p` | `data` `f32` + byte shuffle | 15.0, 0.039 | 13.9, 0.034 |
+
+### Findings
+
+- **`C = 4096` is the best compromise.**
+  - Smaller blocks cost the rank step (1.13x to 1.34x at `C` = 1,024) and lookups (1.5x
+    for one gene) and save no time. They do save memory: `qc_filter` peaks at 155 MB
+    against 354 MB.
+  - `C` = 2,048 ties on time (within 2% everywhere but rank, 1.05x) with 40% less peak in
+    a streamed pass, and nothing at the PCA prefix's held store (974 against 1,094 MB).
+  - Larger blocks give nothing and add peak memory (8,192: +1.4x, 16,384: +2.9x).
+- **`G = 1024` is balanced, and today only its overhead counts.**
+  - Smaller `G` makes every full pass and the rank step slower: 512 costs 6 to 15%, 256
+    costs 25 to 44%.
+  - It wins only lookups with the selection pushed into the read: 1 gene 0.36x to 0.53x,
+    20 genes 0.38x to 0.68x.
+  - Larger `G` makes passes 4 to 12% faster (fewer tiles, fewer per-tile checks) and
+    one-gene lookups 1.9x to 3.8x slower.
+- **`K = 64 Ki` is right.** 16 Ki costs passes and rank 2 to 13%. 256 Ki costs lookups and
+  rank 13 to 33%, since a tile of about 300,000 entries then shares its edge chunks with
+  its neighbours. Neither saves memory.
+- **The zstd level is the one read-side lever, and the write side pays for it.**
+  - Reads: level 9 makes a store pass 11 to 18% faster, lookups 15 to 22% faster, rank on
+    1 thread 12% faster (0.093 to 0.082 s), and stores 15% smaller. Level 6 gets about
+    two thirds of that.
+  - PCA moves 0 to 4%: 12.10's held store reads once.
+  - Writes: a sink's work on 1 thread takes 1.9x at level 6 and 3.8x at level 9. That
+    undoes 12.8 (`sink_h5ad` 0.36 s, `sink_zarr` about 0.7 s on 1 thread) for a 0.01 s
+    gain on rank. Convert takes 2.0x / 4.6x on 1 thread, 1.3x / 2.0x on 10.
+- **`u16` local indices pay on both sides.** `G <= 65,536`, so every local index fits.
+  - Decode: the `indices` take 38% less time at level 3 (`counts` 0.173 to 0.107 s a
+    pass, `log1p` 21 to 13 ms), as much as level 9 gives the `indices`, at level 3's
+    write cost.
+  - Write: half the bytes go to zstd. Expected, not yet measured: faster writes.
+  - Size: `indices` 15% smaller, the store about 10%.
+- **Byte shuffle does not pay.** It decodes `data` 13 to 50% slower and doubles `log1p`'s
+  size. On `u32` indices it only shrinks them (0.171 against 0.173 s), and on `u16`
+  indices it gives nothing. Row deltas shrink `u16` indices another 35% with no decode
+  gain, and would add a prefix sum to every join. Neither is proposed.
+
+### Options
+
+| # | Option | Expected gain | Cost and accuracy risk | Format impact |
+|---|---|---|---|---|
+| A | **Keep `C = 4096`, `G = 1024`, `K = 64 Ki`, `S = 1 Mi`, zstd level 3 as the measured defaults.** Drop "provisional" from `DEFAULT_*` and `estimate.rs`'s assumptions, put this table and the choice in `docs/format.md` §4.1/§4.4 (the Done-when) | None (today's speed, now measured) | None | None |
+| B | **`u16` `indices` when `G <= 65,536`** (12.10's F, narrowed): writers store `indices` as `uint16`; the tile reader widens while it joins (the join already adds the gene block's offset); the CellBlock keeps `u32` | About -0.06 s per 50k store pass on 1 thread (about -9% of `qc_filter`, -0.25 s at 200k); rank t-test on 1 thread about 0.093 to 0.085 s, **closing 12.9/12.10's 0.090 target**; writes faster (half the bytes compressed); stores about 10% smaller | No accuracy risk: same values, same blocks, outputs bit-identical. Code: `layer_open` (accept either width), `tile_reader` (`read_entries` widening), the writers (`layer_io`, `layer_stream`, `store_writer`), concat and the h5ad export if they copy raw arrays, `format.md` §4.2/§4.5, tests | **`format_version` 0.1 -> 0.2** (format.md §11: a new allowed dtype is a minor bump). Readers keep reading 0.1 (`u32`) and read 0.2. Writers write 0.2. 10.6's table lists both. No 0.1 store was published (10.6 not released), so nothing outside this machine is affected |
+| C | Convert at level 6 (sinks stay at 3) | Store passes -9 to -14%, lookups -17%, stores -13%, only for converted inputs. Rank reads a sink's output, so it gains nothing | Convert +31% on 10 threads, +100% on 1. A default that one-thread users pay for every dataset. Not proposed as a default; a `zstd_level` argument on `convert` could offer it later | None (the level is already recorded per array) |
+| D | Level 6 or 9 for sinks too | Rank -8% / -12% on 1 thread | A sink's write 1.9x / 3.8x on 1 thread. **Not proposed** | None |
+| E | `G = 512` | Lookups 0.5x to 0.7x, once a gene selection reaches the read | Passes and rank +6 to 15% today, for a gain no Python path can reach yet. **Not now**: revisit with the pushdown follow-up | None |
+| F | Byte shuffle, row deltas | Smaller indices only | Slower data decode, larger `log1p`. **Not proposed** | Would be a format change |
+
+### Recommendation
+
+**A + B.** A records what the study found: today's shape, chunk and level are the measured
+best for every workflow step. B is the one format change that pays: on the reads 12.9 and
+12.10 left, on writes, and on size, with no accuracy risk. It is a minor version bump, and
+0.1 stores stay readable. C, D and F are not proposed. E waits for a follow-up task: **push
+a `select_genes` (and `pull_genes`' genes) into the scan's read**, so a gene lookup reads
+its gene blocks, not the whole layer. Then re-run this study's lookup rows to decide `G`.
+
+### Proposed stop condition
+
+- **Targets** (interleaved against `514becb`'s build, 5 rounds, ratios applied to 12.10's
+  quiet numbers):
+  - `rank_genes_groups` t-test on 1 thread at most **0.090 s** (12.9's target: a ratio of
+    at most 0.978 to 0.092 s);
+  - the `qc_filter` pass on 1 thread at most 0.95x;
+  - writing the workflow's output (`sink_zarr`, `sink_h5ad`) and `convert` no slower on
+    1 and 10 threads;
+  - every 4- and 10-thread step no slower (within 3%);
+  - 200k `qc_filter` and `pca` at 1, 4 and 10 threads recorded.
+- **Accuracy:** every workflow output and the `rank_genes_groups` frames bit-identical to
+  `514becb`'s at 1, 4 and 10 threads. A 0.1 store (12.1's 50k) still reads and gives the
+  same outputs. The store reader's tests (corrupt tiles, selections, counted reads, the
+  remote store suite) pass, with new cases for `u16` and for a 0.1 store.
+- **Time box:** one working day for B. If B misses the rank target, A and B land as long as
+  B keeps every other condition, and the rest goes back as a note.
+
+### Approval and result (phase 3, Dec 1, 2026): A + B
+
+The user approved "A+B (Recommended)" with this stop condition and time box. The
+gene-selection pushdown became plan task 12.14.
+
+**What was built.**
+- `format_version` 0.2 (`store_version.rs`, `docs/format.md` §4.2, §11.1). Writers store
+  `indices` as `uint16` when `G <= 65,536` (`LayerArrays::indices`,
+  `store_index_shard`, `store_index_1d`).
+- Readers take the dtype from the store's version (`open_layer`): 0.1 is always `uint32`,
+  0.2 follows `G`, and any other dtype is `KY-E107`.
+- The tile reader widens to `u32` as it copies each shard piece out
+  (`read_entries_widened`). The join, the CellBlock, the held store and every operator
+  are unchanged.
+- `read_layer` checks the root's version when the store has one.
+- A store written by the 0.1 writer (`tests/fixtures/stores/format_0_1`, `514becb`,
+  64 x 16 tiles, `float32` and `uint32` layers) reads as its source converted today:
+  - every selection's blocks in Rust (`older_formats.rs`);
+  - a normalize, `log1p`, HVG and `pull_genes` plan in Python (`test_release.py`).
+- Defaults unchanged (A). The study's tables and the choice are in `docs/format.md` §4.1;
+  "provisional" was dropped from the constants.
+
+**Method.** The same interleaving as phase 1: 5 rounds, the bench lock, no run dropped,
+1-minute load 3.8 to 10.6.
+- "Before" is `514becb`'s extension: main's build at `b4b9004`, whose commits after
+  `514becb` touch only docs. It is frozen in `kyto-10-4/before`, reading 12.1's 0.1 stores.
+- "After" is this change, reading the same data converted to 0.2.
+- `pca@1` at 50k moved with the load in the first run (rounds 0 to 2 after slower, 3 and 4
+  faster). It was re-run with 9 rounds, and that row is given.
+- Ratios are applied to 12.10's quiet numbers where it has them.
+
+| Step | Threads | Before | After | Ratio (wall, CPU) | After on 12.10's quiet base |
+|---|---|---|---|---|---|
+| `qc_filter` pass, 50k | 1 | 0.729 s | 0.650 s | 0.892, 0.901 | 0.73 -> **0.65 s** (target 0.95x) |
+| `qc_filter` pass, 50k | 4 / 10 | 0.295 / 0.212 s | 0.257 / 0.198 s | 0.869, 0.891 / 0.932, 0.907 | 0.25 -> 0.22 / 0.22 -> 0.21 s |
+| QC to PCA prefix, 50k | 1 | 3.528 s | 3.444 s | 0.976, 0.977 | |
+| QC to PCA prefix, 50k | 4 / 10 | 1.524 / 1.174 s | 1.498 / 1.153 s | 0.983, 0.988 / 0.982, 0.985 | |
+| `rank_genes_groups` t-test | 1 | 0.097 s | 0.087 s | 0.892, 0.946 | 0.092 -> **0.082 s** (target 0.090: **met**) |
+| `rank_genes_groups` t-test | 4 / 10 | 0.046 / 0.041 s | 0.039 / 0.037 s | 0.842, 0.941 / 0.912, 0.939 | 0.046 -> 0.039 / 0.041 -> 0.037 s |
+| `sink_zarr` of the workflow output | 1 / 10 | 0.989 / 0.370 s | 0.839 / 0.352 s | 0.848, 0.871 / 0.951, 0.859 | |
+| `sink_h5ad` of the workflow output | 1 / 10 | 0.595 / 0.374 s | 0.543 / 0.375 s | 0.912, 0.929 / 1.003, 0.914 | |
+| the same plan, no sink | 1 / 10 | 0.245 / 0.066 s | 0.210 / 0.060 s | 0.857, 0.882 / 0.908, 0.890 | |
+| `convert`, 50k | 1 / 10 | 2.177 / 1.225 s | 1.955 / 1.195 s | 0.898, 0.920 / 0.975, 0.888 | |
+| `qc_filter` pass, 200k | 1 / 4 / 10 | 2.863 / 1.003 / 0.731 s | 2.561 / 0.888 / 0.670 s | 0.894 / 0.885 / 0.916 (CPU 0.885 / 0.886 / 0.901) | |
+| QC to PCA prefix, 200k | 1 / 4 / 10 | 14.16 / 5.22 / 4.01 s | 13.49 / 5.13 / 3.95 s | 0.953 / 0.983 / 0.987 | |
+
+- **Stop condition met.**
+  - rank t-test on 1 thread is 0.082 s against the 0.090 s target. It was 1.30x scanpy's
+    0.079 s in 12.9 and is now about 1.04x.
+  - The `qc_filter` pass on 1 thread is 0.89x.
+  - Writes and convert are faster, not slower: `sink_zarr` 0.85x on 1 thread.
+    `sink_h5ad` on 10 threads is the one tie, at 1.003 wall and 0.914 CPU.
+  - Every 4- and 10-thread step is at 0.84x to 1.003x.
+- **Peak RSS:** unchanged within 4% on every row (the CellBlock is still `u32`).
+- **Size:** stores are 10% smaller: 50k 117 to 105 MB, 200k 465 to 417 MB.
+- **Bits:** checked at 1, 4 and 10 threads, against before at 1 thread (so across thread
+  counts too).
+  - The full workflow's output (`sink_zarr`) is byte-identical in every file but the
+    `indices` arrays (the change itself) and the root `zarr.json` (the version), with
+    every layer's values equal.
+  - The `rank_genes_groups` frames (t-test and Wilcoxon) are bit-identical.
+  - Each holds for before on the 0.1 store, after on the 0.2 store, and after reading the
+    old 0.1 store.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

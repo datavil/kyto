@@ -296,8 +296,8 @@ message = "the store at '{store}' has format_version '{found}', but this kyto re
 hint = "open the store with the kyto version that wrote it, or rewrite it with this one"
 fields = [
     { name = "store", type = "str", doc = "The store path.", example = "pbmc.kyto" },
-    { name = "found", type = "str", doc = "The store's format_version.", example = "0.2" },
-    { name = "supported", type = "list[str]", doc = "The format versions this kyto reads.", example = ["0.1"] },
+    { name = "found", type = "str", doc = "The store's format_version.", example = "0.3" },
+    { name = "supported", type = "list[str]", doc = "The format versions this kyto reads.", example = ["0.1", "0.2"] },
 ]
 
 [[errors]]

@@ -136,7 +136,7 @@ use crate::sink::Sink;
 use crate::with_columns::Columns;
 
 /// Inner chunk size `K` of `indices` and `data` the estimate assumes: the store
-/// writer's default (`kyto_store::DEFAULT_NNZ_CHUNK_SIZE`, provisional until 10.4).
+/// writer's default (`kyto_store::DEFAULT_NNZ_CHUNK_SIZE`, task 10.4).
 /// `schema.json` does not record a store's own `K`.
 pub const ASSUMED_NNZ_CHUNK_SIZE: u64 = 1 << 16;
 

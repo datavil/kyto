@@ -228,8 +228,8 @@ A store has a format_version this kyto does not read (format.md section 11).
 - Hint: `open the store with the kyto version that wrote it, or rewrite it with this one`
 - Fields:
     - `store` (str): The store path. Example: `pbmc.kyto`.
-    - `found` (str): The store's format_version. Example: `0.2`.
-    - `supported` (list[str]): The format versions this kyto reads. Example: `'0.1'`.
+    - `found` (str): The store's format_version. Example: `0.3`.
+    - `supported` (list[str]): The format versions this kyto reads. Example: `'0.1', '0.2'`.
 
 ## KY-E116
 

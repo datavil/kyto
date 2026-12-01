@@ -116,8 +116,8 @@ impl<S: ?Sized + ReadableStorageTraits + 'static> LayerReader<S> {
         layer: &str,
         grid: TileGrid,
     ) -> Result<Self, KytoError> {
-        check_format_version(&*storage, store)?;
-        let layer = open_layer(&storage, store, layer, &grid)?;
+        let version = check_format_version(&*storage, store)?;
+        let layer = open_layer(&storage, store, layer, &grid, Some(&version))?;
         Ok(Self {
             store: store.to_owned(),
             grid,
@@ -444,7 +444,11 @@ impl<S: ?Sized + ReadableStorageTraits + 'static> LayerReader<S> {
         let (indices, data) = if read_start == read_end {
             (Vec::new(), Vec::new())
         } else {
-            let indices: Vec<u32> = read_entries(&layer.indices, read_start..read_end)?;
+            let indices: Vec<u32> = if layer.narrow_indices {
+                read_entries_widened::<S, u16, u32>(&layer.indices, read_start..read_end)?
+            } else {
+                read_entries(&layer.indices, read_start..read_end)?
+            };
             let data: Vec<T> = read_entries(&layer.data, read_start..read_end)?;
             (indices, data)
         };
@@ -607,6 +611,21 @@ where
     S: ?Sized + ReadableStorageTraits + 'static,
     T: zarrs::array::ElementOwned + bytemuck::Pod + Send,
 {
+    read_entries_widened::<S, T, T>(array, range)
+}
+
+/// As [`read_entries`], with each stored `N` converted to `T` as a piece is copied
+/// out (format 0.2's `uint16` `indices` into the CellBlock's `u32`, format.md §4.2):
+/// no second pass over the range and no full-width copy of the stored values.
+fn read_entries_widened<S, N, T>(
+    array: &Array<S>,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<T>, KytoError>
+where
+    S: ?Sized + ReadableStorageTraits + 'static,
+    N: zarrs::array::ElementOwned + Copy + Send,
+    T: From<N> + bytemuck::Pod + Send,
+{
     let shard = array
         .chunk_shape(&[0])
         .ok()
@@ -623,7 +642,8 @@ where
         start = end;
     }
     if pieces.len() <= 1 {
-        return read_subset(array, std::slice::from_ref(&range));
+        let values: Vec<N> = read_subset(array, std::slice::from_ref(&range))?;
+        return Ok(values.into_iter().map(T::from).collect());
     }
     let mut out = vec![T::zeroed(); (range.end - range.start) as usize];
     let mut slices = Vec::with_capacity(pieces.len());
@@ -638,8 +658,10 @@ where
         .par_iter()
         .zip(slices)
         .map(|(piece, slice)| {
-            let values: Vec<T> = read_subset(array, std::slice::from_ref(piece))?;
-            slice.copy_from_slice(&values);
+            let values: Vec<N> = read_subset(array, std::slice::from_ref(piece))?;
+            for (out, value) in slice.iter_mut().zip(values) {
+                *out = T::from(value);
+            }
             Ok(())
         })
         .collect::<Vec<Result<(), KytoError>>>()

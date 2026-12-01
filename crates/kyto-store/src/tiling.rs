@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn default_is_provisional_4096_by_1024() {
+    fn default_is_4096_by_1024() {
         assert_eq!(Tiling::default(), tiling(4096, 1024));
     }
 }

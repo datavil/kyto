@@ -4,7 +4,8 @@
 //! Zarr storage, check their dtypes and shapes against the tile grid, and read and
 //! check `tile_offsets` (format.md §4.7 step 1).
 //! Does not: read `indptr`, `indices` or `data` (see `layer_io` for a whole layer,
-//! `tile_reader` for selected tiles), or check `format_version` (see `store_version`).
+//! `tile_reader` for selected tiles), or check `format_version` (see `store_version`);
+//! given the version, it checks the `indices` dtype the version implies (§4.2).
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use zarrs::group::Group;
 use zarrs::storage::{ReadableStorageTraits, StoreKey};
 
 use crate::names::validate_member_name;
+use crate::store_version::{MAX_U16_GENE_BLOCK_SIZE, index_dtype};
 use crate::tile_decode::check_tile_offsets;
 use crate::tiling::TileGrid;
 use crate::value::LayerValue;
@@ -66,8 +68,11 @@ pub(crate) struct OpenedLayer<S: ?Sized> {
     pub name: String,
     /// `indptr`, `uint32 [n_cell_blocks, n_gene_blocks, C + 1]`.
     pub indptr: Array<S>,
-    /// `indices`, `uint32 [nnz]`.
+    /// `indices`, `uint16` or `uint32 [nnz]` (format.md §4.2).
     pub indices: Array<S>,
+    /// Whether `indices` is `uint16` (format 0.2 with `G <= 65,536`); readers widen it
+    /// to the CellBlock's `u32`.
+    pub narrow_indices: bool,
     /// `data`, `float32` or `uint32 [nnz]`.
     pub data: Array<S>,
     /// The dtype of `data`.
@@ -78,7 +83,10 @@ pub(crate) struct OpenedLayer<S: ?Sized> {
 
 /// Open layer `name` of the store in `storage`, laid out on `grid`.
 ///
-/// `store` names the store in error messages.
+/// `store` names the store in error messages. `version` is the store's checked
+/// `format_version`, which fixes the `indices` dtype (format.md §4.2); `None` (a layer
+/// written without a root group, `layer_io`) accepts the dtype any version allows for
+/// the grid's gene blocks.
 ///
 /// # Errors
 /// - `KY-E102` if `name` breaks format.md §2.1.
@@ -91,6 +99,7 @@ pub(crate) fn open_layer<S: ?Sized + ReadableStorageTraits + 'static>(
     store: &str,
     name: &str,
     grid: &TileGrid,
+    version: Option<&str>,
 ) -> Result<OpenedLayer<S>, KytoError> {
     validate_member_name("layer", name)?;
     let group_path = format!("/layers/{name}");
@@ -162,7 +171,34 @@ pub(crate) fn open_layer<S: ?Sized + ReadableStorageTraits + 'static>(
         Some(DataType::UInt64),
         Some(vec![grid.n_tiles() + 1]),
     )?;
-    let indices = open("indices", Some(DataType::UInt32), None)?;
+    let indices = open("indices", None, None)?;
+    let stored_index = indices.data_type().to_string();
+    let narrow_indices = if stored_index == DataType::UInt16.to_string() {
+        true
+    } else if stored_index == DataType::UInt32.to_string() {
+        false
+    } else {
+        return Err(corrupt(format!(
+            "array indices has dtype {stored_index}; a layer stores uint16 or uint32 indices"
+        )));
+    };
+    let expected = match version {
+        Some(version) => Some(index_dtype(version, grid.gene_block_size())),
+        // Without a version, uint16 only where every local index fits.
+        None if narrow_indices && grid.gene_block_size() > MAX_U16_GENE_BLOCK_SIZE => {
+            Some(DataType::UInt32)
+        }
+        None => None,
+    };
+    if let Some(expected) = expected
+        && expected.to_string() != stored_index
+    {
+        return Err(corrupt(format!(
+            "array indices has dtype {stored_index}, not {expected} (format_version {}, gene blocks of {})",
+            version.unwrap_or("unknown"),
+            grid.gene_block_size()
+        )));
+    }
     let data = open("data", None, Some(indices.shape().to_vec()))?;
     let stored = data.data_type().to_string();
     let dtype = if stored == f32::ZARR_DTYPE {
@@ -189,10 +225,24 @@ pub(crate) fn open_layer<S: ?Sized + ReadableStorageTraits + 'static>(
         name: name.to_owned(),
         indptr,
         indices,
+        narrow_indices,
         data,
         dtype,
         tile_offsets,
     })
+}
+
+/// Read a whole `indices` array as `u32`, widening a `uint16` one (format.md §4.2).
+pub(crate) fn read_all_indices<S>(layer: &OpenedLayer<S>) -> Result<Vec<u32>, KytoError>
+where
+    S: ?Sized + ReadableStorageTraits + 'static,
+{
+    if layer.narrow_indices {
+        let narrow: Vec<u16> = read_all(&layer.indices)?;
+        Ok(narrow.into_iter().map(u32::from).collect())
+    } else {
+        read_all(&layer.indices)
+    }
 }
 
 /// Read a whole array.

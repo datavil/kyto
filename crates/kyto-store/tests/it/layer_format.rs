@@ -111,11 +111,12 @@ fn metadata_matches_format_4_2_and_4_4() {
             json!(["tile"])
         )
     );
+    // Format 0.2 (task 10.4): local indices of gene blocks up to 65,536 wide are uint16.
     assert_eq!(
         read_json(&layer.join("indices/zarr.json")),
         array_json(
             json!([4]),
-            "uint32",
+            "uint16",
             json!([4]),
             json!(0),
             sharding(json!([2])),
@@ -133,6 +134,31 @@ fn metadata_matches_format_4_2_and_4_4() {
             json!(["entry"])
         )
     );
+}
+
+/// Gene blocks wider than 65,536 keep `uint32` indices (format.md §4.2), and both widths
+/// read back the same values, at the edge of the `uint16` range too.
+#[test]
+fn index_width_follows_the_gene_block_size() {
+    let wide = CsrMatrix {
+        n_cells: 2,
+        n_genes: 70_000,
+        indptr: vec![0, 3, 4],
+        indices: vec![0, 65_535, 69_999, 65_536],
+        data: vec![1.0_f32, 2.0, 3.0, 4.0],
+    };
+    for (gene_block_size, dtype) in [(65_536, "uint16"), (65_537, "uint32"), (70_000, "uint32")] {
+        let store = tempfile::tempdir().unwrap();
+        let tiling = Tiling {
+            cell_block_size: 2,
+            gene_block_size,
+        };
+        write_layer(store.path(), "counts", &wide, tiling, &OPTIONS).unwrap();
+        let metadata = read_json(&store.path().join("layers/counts/indices/zarr.json"));
+        assert_eq!(metadata["data_type"], dtype, "G = {gene_block_size}");
+        let back: CsrMatrix<f32> = read_layer(store.path(), "counts", 2, 70_000, tiling).unwrap();
+        assert_eq!(back, wide, "G = {gene_block_size}");
+    }
 }
 
 /// Every file under `root`, by relative path, with its bytes.

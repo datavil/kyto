@@ -84,7 +84,7 @@ for kyto releases:
 
 | kyto | Writes | Reads |
 | --- | --- | --- |
-| 0.1.x | 0.1 | 0.1 |
+| 0.1.x | 0.2 | 0.1, 0.2 |
 
 The table's last row is checked against `SUPPORTED_FORMAT_VERSIONS` in
 `crates/kyto-store/src/store_version.rs` by `tests/test_release.py`, which also opens a

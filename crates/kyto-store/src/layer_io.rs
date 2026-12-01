@@ -17,15 +17,17 @@ use zarrs::array_subset::ArraySubset;
 use zarrs::filesystem::FilesystemStore;
 
 use crate::csr::CsrMatrix;
-use crate::layer_open::{LAYER_KIND, open_layer, read_all};
+use crate::layer_open::{LAYER_KIND, open_layer, read_all, read_all_indices};
 use crate::names::{find_case_insensitive, validate_member_name};
+use crate::store_version::check_format_version;
 use crate::tile_decode::decode_cell_block;
 use crate::tile_encode::{TiledEntries, encode_cell_block};
 use crate::tiling::{TileGrid, Tiling};
 use crate::value::LayerValue;
 use crate::write_options::LayerWriteOptions;
 use crate::zarr_arrays::{
-    LayerArrays, TILE_OFFSETS_CHUNK, store_1d, store_chunk, store_group, store_io, store_metadata,
+    LayerArrays, TILE_OFFSETS_CHUNK, store_1d, store_chunk, store_group, store_index_1d, store_io,
+    store_metadata,
 };
 
 fn open_storage(store: &Path) -> Result<Arc<FilesystemStore>, KytoError> {
@@ -90,11 +92,11 @@ pub fn write_layer<T: LayerValue>(
         }
     }
     let tile_offsets = arrays.tile_offsets()?;
-    let indices = arrays.entries::<u32>("indices")?;
+    let indices = arrays.indices()?;
     let data = arrays.entries::<T>("data")?;
     let shard = options.nnz_shard_size;
     store_1d(&tile_offsets, &entries.tile_offsets, TILE_OFFSETS_CHUNK, 0)?;
-    store_1d(&indices, &entries.indices, shard, 0)?;
+    store_index_1d(&indices, &entries.indices, shard)?;
     store_1d(&data, &entries.data, shard, T::zero())?;
     for array in [&indptr, &tile_offsets, &indices, &data] {
         store_metadata(array)?;
@@ -110,7 +112,9 @@ pub fn write_layer<T: LayerValue>(
 /// # Errors
 /// - `KY-E102` if `name` breaks format.md §2.1.
 /// - `KY-E104` or `KY-E105` if `tiling` or the shape is invalid.
-/// - `KY-E107` if the layer breaks format.md §4.
+/// - `KY-E115` or `KY-E116` if the store has a root `zarr.json` of an unsupported or
+///   missing `format_version` (§3, §11).
+/// - `KY-E107` if the layer breaks format.md §4, its `indices` dtype included (§4.2).
 /// - `KY-E108` if the layer stores another value dtype than `T`.
 /// - `KY-E109` if the store has no layer `name`.
 /// - `KY-E110` if the file system or zarrs fails.
@@ -124,12 +128,21 @@ pub fn read_layer<T: LayerValue>(
     validate_member_name("layer", name)?;
     let grid = TileGrid::new(n_cells, n_genes, tiling)?;
     let storage = open_storage(store)?;
-    let layer = open_layer(&storage, &store.display().to_string(), name, &grid)?;
+    let store_text = store.display().to_string();
+    // A store with a root group has a version, which fixes the indices dtype; a layer
+    // written alone (`write_layer`) has none, and any dtype valid for its grid reads.
+    let version = if store.join("zarr.json").is_file() {
+        Some(check_format_version(&*storage, &store_text)?)
+    } else {
+        None
+    };
+    let layer = open_layer(&storage, &store_text, name, &grid, version.as_deref())?;
     check_value_dtype::<T>(name, layer.data.data_type())?;
     let nnz = layer.indices.shape().first().copied().unwrap_or(0);
+    let indices = read_all_indices(&layer)?;
     let entries = TiledEntries {
         tile_offsets: layer.tile_offsets,
-        indices: read_all(&layer.indices)?,
+        indices,
         data: read_all(&layer.data)?,
     };
     let indptr = layer.indptr;

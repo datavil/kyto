@@ -16,6 +16,7 @@ from pathlib import Path
 from types import ModuleType
 
 import kyto as ky
+import polars as pl
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,15 +39,13 @@ wheel_smoke = _load_script("wheel_smoke")
 def _supported_format_versions() -> list[str]:
     """The versions in `SUPPORTED_FORMAT_VERSIONS`, read from the Rust source."""
     source = (ROOT / "crates/kyto-store/src/store_version.rs").read_text("utf-8")
-    written = re.search(r'pub const FORMAT_VERSION: &str = "([^"]+)";', source)
+    constants = dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', source))
     listed = re.search(
         r"pub const SUPPORTED_FORMAT_VERSIONS: &\[&str\] = &\[(.*)\];", source
     )
-    assert written is not None and listed is not None
+    assert "FORMAT_VERSION" in constants and listed is not None
     return [
-        written.group(1)
-        if item.strip() == "FORMAT_VERSION"
-        else item.strip().strip('"')
+        constants.get(item.strip(), item.strip().strip('"'))
         for item in listed.group(1).split(",")
         if item.strip()
     ]
@@ -166,9 +165,9 @@ def test_this_kyto_writes_the_newest_version_it_reads(written_store: Path) -> No
     assert ky.scan(written_store).count_cells() == wheel_smoke.N_CELLS
 
 
-# "0.0" is older than any version kyto has written, "0.2" newer; "1.0" and "1.1" are
+# "0.0" is older than any version kyto has written, "0.3" newer; "1.0" and "1.1" are
 # what a 1.x kyto writes. Before 1.0 every one of them is refused.
-@pytest.mark.parametrize("version", ["0.0", "0.2", "1.0", "1.1", "0.01", "1"])
+@pytest.mark.parametrize("version", ["0.0", "0.3", "1.0", "1.1", "0.01", "1"])
 def test_unread_format_versions_are_refused_with_ky_e115(
     written_store: Path, tmp_path: Path, version: str
 ) -> None:
@@ -186,6 +185,44 @@ def test_unread_format_versions_are_refused_with_ky_e115(
     # Refusing is read-only: the store is left as it was (docs/release.md).
     root = json.loads((store / "zarr.json").read_text(encoding="utf-8"))
     assert root["attributes"]["kyto"]["format_version"] == version
+
+
+FORMAT_0_1 = ROOT / "tests" / "fixtures" / "stores" / "format_0_1"
+
+
+def test_a_format_0_1_store_gives_what_its_source_gives_today(tmp_path: Path) -> None:
+    """A store written by the 0.1 writer (``uint32`` indices, task 10.4) still reads.
+
+    ``store.kyto`` was written from ``source.h5ad`` by kyto at ``514becb`` (64-cell by
+    16-gene tiles); the same source converted now is a 0.2 store. A plan over each
+    gives the same frame, and reading leaves the old store at 0.1.
+    """
+    old = FORMAT_0_1 / "store.kyto"
+    new = tmp_path / "new.kyto"
+    ky.convert(FORMAT_0_1 / "source.h5ad", new)
+
+    def version(store: Path) -> str:
+        root = json.loads((store / "zarr.json").read_text(encoding="utf-8"))
+        return str(root["attributes"]["kyto"]["format_version"])
+
+    assert version(old) == "0.1"
+    assert version(new) == _supported_format_versions()[-1]
+
+    def run(store: Path) -> pl.DataFrame:
+        atlas = (
+            ky.scan(store)
+            .with_default_layer("counts")
+            .normalize_total(target_sum=1e4)
+            .log1p()
+            .highly_variable_genes(n_top_genes=10)
+        )
+        genes = ["ENSG00000", "ENSG00017", "ENSG00039"]
+        frame = atlas.pull_genes(genes, layer="log1p")
+        umi = ky.scan(store).pull_genes(genes, layer="umi")
+        return frame.join(umi, on="cell_id", suffix="_umi")
+
+    assert run(old).equals(run(new))
+    assert version(old) == "0.1"
 
 
 def test_release_md_reads_table_matches_the_store_reader() -> None:

@@ -30,7 +30,8 @@ use crate::tiling::{TileGrid, Tiling};
 use crate::value::LayerValue;
 use crate::write_options::LayerWriteOptions;
 use crate::zarr_arrays::{
-    LayerArrays, StoreArray, TILE_OFFSETS_CHUNK, store_1d, store_metadata, store_shard,
+    LayerArrays, StoreArray, TILE_OFFSETS_CHUNK, store_1d, store_index_shard, store_metadata,
+    store_shard,
 };
 
 /// Largest number of cells (format.md §4.5); sizes the arrays chunks are written through.
@@ -81,7 +82,7 @@ impl<T: LayerValue> LayerStream<T> {
             options: &options,
         };
         let indptr = arrays.indptr()?;
-        let indices = arrays.entries::<u32>("indices")?;
+        let indices = arrays.indices()?;
         let data = arrays.entries::<T>("data")?;
         Ok(Self {
             storage: storage.clone(),
@@ -174,7 +175,7 @@ impl<T: LayerValue> LayerStream<T> {
         // Both arrays at once; the first error in array order (R11).
         let (indices, data) = rayon::join(
             || {
-                store_shard(
+                store_index_shard(
                     &self.storage,
                     &self.indices,
                     &shard,
@@ -216,7 +217,7 @@ impl<T: LayerValue> LayerStream<T> {
         };
         let indptr = arrays.indptr()?;
         let tile_offsets = arrays.tile_offsets()?;
-        let indices = arrays.entries::<u32>("indices")?;
+        let indices = arrays.indices()?;
         let data = arrays.entries::<T>("data")?;
         for array in [&indptr, &tile_offsets, &indices, &data] {
             store_metadata(array)?;
