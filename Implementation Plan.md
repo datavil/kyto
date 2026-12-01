@@ -93,6 +93,35 @@ Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14,
   - Done when: `kyto_steps.py` on the 50k data gives a neighbours step of at most 11.8 s on 1 thread (1.2x scanpy's warm 9.8 s) with mean recall of at least 0.99 against exact search and Leiden ARI of 1.0 against scanpy; neighbours on 4 and 10 threads no slower than 10.8's exact times (8.2 s, 4.6 s); results identical across thread counts (R11); `performance.md` and deviations.md updated.
   - Parity: [`neighbors_parity.rs`](crates/kyto-exec/tests/it/neighbors_parity.rs) must keep passing; [tolerances](tests/parity/tolerances.toml) `neighbors.*`.
 
+### Best-practice features (from [feature-gaps.md](feature-gaps.md), added Dec 1, 2026)
+
+The gaps rated 7 or more against the single-cell best practices book (feature-gaps.md, section 1), added at the user's request. Each streams where the method allows, is checked against its reference package, and records time and peak memory in `performance.md`. Origins: R packages are matched through their Python ports or fixtures exported from R.
+
+- [ ] **6.20 Pseudobulk differential expression.** `aggregate` over several `by` columns (sample × cell type) with a cell count per group and edgeR-style `filter_by_expr`, then a negative-binomial GLM with Wald tests (the DESeq2 method). Origin: DESeq2 and edgeR (R), PyDESeq2 (Python). Significance 9/10: the book's recommended way to test conditions across samples. The sums stream; the fit runs on the small samples × genes matrix.
+  - Depends: 6.19
+  - Done when: log2 fold changes, p-values and adjusted p-values match PyDESeq2 within stated tolerances on a fixture with replicates; groups below the count threshold are dropped as edgeR's `filterByExpr` does; deviations.md records any difference.
+- [ ] **6.21 Native Harmony integration.** Harmony on a kyto PCA embedding (cells × 50, fits in memory at 1M cells), so the default batch integration needs no extra package. scVI and scANVI stay interop (6.11). Origin: harmony (R), harmonypy (Python). Significance 9/10: batch integration is in most multi-sample analyses.
+  - Depends: 6.5, 6.11
+  - Done when: the corrected embedding matches harmonypy within stated tolerances on a two-batch fixture, results are identical across thread counts (R11), and integration metrics (batch mixing, label conservation) are no worse than harmonypy's.
+- [ ] **6.22 Outlier QC by MADs.** A cell expression such as `qc.is_outlier(expr, n_mads=5, by="sample")` (median and MAD over cells, per group) and `pct_counts_in_top_N_genes` (deviations.md row "QC outputs not provided"). Origin: the scanpy workflow of the book and scater's `isOutlier` (R). Significance 8/10: automatic thresholds replace hand-picked cut-offs.
+  - Depends: 6.1
+  - Done when: outlier flags equal scater's `isOutlier` and the book's Python function on pbmc3k and a multi-sample fixture; `pct_counts_in_top_N_genes` matches scanpy's `calculate_qc_metrics`.
+- [ ] **6.23 Analytic Pearson residuals.** `normalize_pearson_residuals(theta, clip)` as a lazy per-block map from gene and cell totals (two statistics passes), and `highly_variable_genes(flavor="pearson_residuals")`. Origin: scanpy `experimental.pp` (Python), sctransform's analytic form (R). Significance 7/10: the book's recommended normalization for UMI counts.
+  - Depends: 6.2, 6.3
+  - Done when: residuals and selected genes match `sc.experimental.pp` within stated tolerances on pbmc3k; the map streams with peak memory bounded by one block plus the per-gene and per-cell totals.
+- [ ] **6.24 Deviance gene selection.** `highly_variable_genes(flavor="deviance")`: binomial deviance per gene on counts, optional `batch_key`, one streamed pass. Origin: scry `devianceFeatureSelection` (R). Significance 7/10: the book's recommended feature selection.
+  - Depends: 6.3
+  - Done when: deviances and the selected genes match scry on a fixture exported from R, within stated tolerances.
+- [ ] **6.25 Ambient RNA removal.** Import the raw (unfiltered) 10x matrix as a second source, estimate the soup profile from empty droplets, and correct counts per cluster (the SoupX method). Origin: SoupX (R). Significance 7/10: ambient contamination skews markers and DE in droplet data.
+  - Depends: 2.6, 6.8
+  - Done when: the estimated contamination fraction and corrected counts match SoupX on a fixture exported from R, within stated tolerances; the soup sum and the correction both stream.
+- [ ] **6.26 Gene set and TF activity scores.** A per-cell scoring step for a weighted gene-set network (ULM first, then AUCell), taking the network as a Polars frame (CollecTRI, PROGENy or MSigDB supplied by the user, e.g. from decoupler), plus scanpy's `score_genes`. Origin: decoupler (Python and R), scanpy. Significance 7/10: pathway and transcription-factor activity per cell.
+  - Depends: 6.2
+  - Done when: ULM, AUCell and `score_genes` results match decoupler and scanpy on pbmc3k within stated tolerances; scoring streams with one block in memory.
+- [ ] **6.27 CellTypist annotation.** Apply a CellTypist logistic-regression model (its saved weights) as a per-cell streamed score, with majority voting over clusters. Origin: CellTypist (Python). Significance 7/10: automated cell-type labels from a pretrained reference.
+  - Depends: 6.2, 6.8
+  - Done when: predicted labels and probabilities equal `celltypist.annotate` on pbmc3k with a published model, with and without majority voting.
+
 ## 7. Python API (`kyto-py`, `python/kyto`)
 
 Goal: a small, chainable surface where every method has one return type and a typed stub.
@@ -163,6 +192,7 @@ M4 can start 9.1 and 9.2 right after M2, but 9.3 and 9.4 wait for CPU PCA and ne
 | M4 GPU backend | 9.1–9.2, 9.5–9.6, 9.8–9.10 |
 | M5 1.0 release | 2.7–2.8, 6.11, 10.5–10.6 |
 | M6 Optimization | 12.1, 12.4–12.13 (one task per slow step, and follow-ups), and the speed tasks they absorb: 5.22–5.24, 6.15, 6.18, 10.4 |
+| M7 Best-practice features | 6.20–6.27 (from feature-gaps.md, added Dec 1, 2026) |
 | Later: other platforms | 9.3, 9.4, 9.7, 9.11 (NVIDIA and GPU CI) |
 
 M6 starts only when M3 to M5 are done (decided by the user, Nov 21, 2026: "premature optimization is a curse"). Since the Mac proof of concept is the aim (Nov 27, 2026), the NVIDIA-only and GPU CI tasks moved to "Later: other platforms" and do not hold M6 back, and neither does 10.6's publish to PyPI, which waits for the user. Until then tasks build features and correctness; a task that touches a hot path still records its time and peak memory in `performance.md` (AGENTS.md), but nobody chases speed. Speed tasks found earlier (5.22–5.24, 6.15, 6.18, 10.4) wait for M6 and feed 12.1.
