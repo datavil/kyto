@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use kyto_core::{
     Axis, CellExpr, ColumnDtype, ColumnSchema, Expr, ExprAxis, ExprNode, FloatDtype, GeneExpr,
-    GeneQcMetric, LayerDtype, QcMetric, Source,
+    GeneQcMetric, LayerDtype, QcMetric, Source, holds_outlier,
 };
 use kyto_error::KytoError;
 use polars::prelude::{DataFrame, DataType, IntoLazy, Series, col};
@@ -83,6 +83,12 @@ impl LogicalNode for WithColumns {
     fn cell_scope(&self) -> CellScope {
         match &self.columns {
             Columns::Genes(columns) if columns.iter().any(|(_, expr)| !expr.is_metadata_only()) => {
+                CellScope::CrossCell
+            }
+            // An outlier flag needs the medians over every cell first (task 6.22).
+            Columns::Cells(columns)
+                if columns.iter().any(|(_, expr)| holds_outlier(expr.node())) =>
+            {
                 CellScope::CrossCell
             }
             Columns::Cells(_) | Columns::Genes(_) => CellScope::PerCell,
@@ -250,8 +256,11 @@ fn source_dtype(schema: &PlanSchema, axis: Axis, source: &Source) -> ColumnDtype
             QcMetric::GenesDetected => ColumnDtype::UInt32,
             QcMetric::TotalCounts
             | QcMetric::TotalCountsIn { .. }
-            | QcMetric::PercentCountsIn { .. } => ColumnDtype::Float64,
+            | QcMetric::PercentCountsIn { .. }
+            | QcMetric::PercentCountsInTopGenes { .. } => ColumnDtype::Float64,
         },
+        // A flag, null for a null or `NaN` value (task 6.22).
+        Source::Outlier(_) => ColumnDtype::Boolean,
         // As the per-cell metrics: detected cells as `UInt32` (scanpy: `int64`), sums,
         // means and percentages in `f64`; deviations.md, task 6.13.
         Source::GeneQc { metric, .. } => match metric {

@@ -28,6 +28,7 @@ use polars::prelude::{
 
 use crate::cell_block_pool::CellBlockPool;
 use crate::expression::{Prepared, cast, mask};
+use crate::outlier::OutlierGroups;
 use crate::pipeline_block::PipelineBlock;
 use crate::qc::{CellQc, QcValues};
 use crate::run_members::Rows;
@@ -76,6 +77,13 @@ pub(crate) enum CellLeaf {
     Qc { layer: String, qc: Box<CellQc> },
     /// Component `component` of an embedding's rows (task 5.11).
     Embedding { rows: Arc<Rows>, component: usize },
+    /// An outlier flag (task 6.22): its input and group column computed over the block,
+    /// then judged against the limits its statistics pass found.
+    Outlier {
+        input: Box<Evaluation>,
+        by: Option<Box<Evaluation>>,
+        limits: Arc<OutlierGroups>,
+    },
 }
 
 impl Evaluation {
@@ -86,17 +94,26 @@ impl Evaluation {
 
     /// Whether its leaves read the blocks' layers.
     fn reads_layers(&self) -> bool {
-        self.leaves
-            .iter()
-            .any(|leaf| !matches!(leaf, CellLeaf::Embedding { .. }))
+        self.leaves.iter().any(|leaf| match leaf {
+            CellLeaf::Gene { .. } | CellLeaf::Qc { .. } => true,
+            CellLeaf::Embedding { .. } => false,
+            CellLeaf::Outlier { input, .. } => input.reads_layers(),
+        })
     }
 
     /// The layers its leaves read (task 5.16).
-    fn layers(&self) -> impl Iterator<Item = &str> {
-        self.leaves.iter().filter_map(|leaf| match leaf {
-            CellLeaf::Gene { layer, .. } | CellLeaf::Qc { layer, .. } => Some(layer.as_str()),
-            CellLeaf::Embedding { .. } => None,
-        })
+    fn layers(&self) -> Vec<&str> {
+        let mut layers = Vec::new();
+        for leaf in &self.leaves {
+            match leaf {
+                CellLeaf::Gene { layer, .. } | CellLeaf::Qc { layer, .. } => {
+                    layers.push(layer.as_str());
+                }
+                CellLeaf::Embedding { .. } => {}
+                CellLeaf::Outlier { input, .. } => layers.extend(input.layers()),
+            }
+        }
+        layers
     }
 }
 
@@ -155,7 +172,7 @@ impl CellStep {
     /// The layers it reads from a block (task 5.16); none for `take_cells`.
     pub(crate) fn layers(&self) -> Vec<&str> {
         match &self.kind {
-            CellStepKind::Filter(predicate) => predicate.layers().collect(),
+            CellStepKind::Filter(predicate) => predicate.layers(),
             CellStepKind::Take(_) => Vec::new(),
             CellStepKind::Columns(columns) => columns
                 .iter()
@@ -330,6 +347,11 @@ impl CellStep {
                 QcValues::Float64(values) => Series::new("".into(), values),
                 QcValues::UInt32(values) => Series::new("".into(), widen(&values)),
             },
+            CellLeaf::Outlier { input, by, limits } => {
+                let values = self.evaluate(input, block)?;
+                let groups = by.as_ref().map(|by| self.evaluate(by, block)).transpose()?;
+                limits.flags(&values, groups.as_ref(), &self.table_path)?
+            }
         })
     }
 }

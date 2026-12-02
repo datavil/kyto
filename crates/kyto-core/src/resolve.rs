@@ -31,6 +31,7 @@ use crate::expr_dtype::ExprDtype;
 use crate::expr_source::Source;
 use crate::feature_name::FeatureName;
 use crate::gene_ids::GeneIds;
+use crate::outlier::check_input as check_outlier_input;
 use crate::qc_metric::gene_set_error;
 use crate::removed_genes::RemovedGenes;
 use crate::schema::{AtlasSchema, Axis, EmbeddingSchema, TableSchema};
@@ -621,6 +622,26 @@ impl<'a> Resolver<'a> {
                         metric: *metric,
                     },
                     ExprDtype::Numeric,
+                )
+            }
+            Source::Outlier(outlier) => {
+                if A::AXIS != CellAxis::AXIS {
+                    return Err(unknown(
+                        "function".to_owned(),
+                        "is_outlier",
+                        "is_outlier flags cells, so it is a cell expression".to_owned(),
+                        Vec::new(),
+                    ));
+                }
+                let input = self.resolve::<CellAxis>(&outlier.input)?;
+                check_outlier_input(&input)?;
+                if let Some(by) = &outlier.by {
+                    // A cell column that exists here (R6), with its typo suggestions.
+                    self.source::<CellAxis>(&Source::Column { name: by.clone() })?;
+                }
+                (
+                    Source::Outlier(Box::new(outlier.with_input(input))),
+                    ExprDtype::Boolean,
                 )
             }
             Source::Feature { name } => self.feature::<A>(name, &code())?,

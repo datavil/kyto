@@ -1,0 +1,325 @@
+{
+ "arrays": {
+  "pbmc3k/log1p_genes_detected/flag": {
+   "digest": "313cbe4e4d7da463139e8fea3b868681ddc2ba2464af63afcd8cdd09880555d7",
+   "dtype": "|i1",
+   "shape": [
+    2700
+   ]
+  },
+  "pbmc3k/log1p_genes_detected/group": {
+   "digest": "fe67f4903642614b8a54ade65ad5723560531080bce43e6370a23d677b097ee6",
+   "dtype": "<U1",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/log1p_genes_detected/higher": {
+   "digest": "bafed61f25e7f1ce06eba8a82d7cbbb476bd037e3f6dfcb6c0c97b542f0bab6f",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/log1p_genes_detected/lower": {
+   "digest": "d39b00655d635cf09eaefeb3a2798f8b5c529e14e92c621c727de6bfcb5bc394",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/log1p_total_counts/flag": {
+   "digest": "eb1004471098aba52b892117999d1d8ff55e5fc25c3b3cbb9fdd62ac1753ec8a",
+   "dtype": "|i1",
+   "shape": [
+    2700
+   ]
+  },
+  "pbmc3k/log1p_total_counts/group": {
+   "digest": "b315e33a4d77cf46b37795094b764e0e23a5c49f1749b0b50c34dcf22e659fb5",
+   "dtype": "<U1",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/log1p_total_counts/higher": {
+   "digest": "76cf321e3dabf5dfc80cffc8ddbadce2d71d974121d6dd9fdebb00a6d47558f3",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/log1p_total_counts/lower": {
+   "digest": "007eb3d20aeb1f0ecf5053c1f553f230c95980c38d66874c08b964bb58ff91dd",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_mito_higher/flag": {
+   "digest": "412a9021e7a5538178d2b813d827e8c24f350bdd00b47c55ac56dea6fd4dfe92",
+   "dtype": "|i1",
+   "shape": [
+    2700
+   ]
+  },
+  "pbmc3k/percent_mito_higher/group": {
+   "digest": "b61f3aee0373570dc363c13cafe4dd29b00d1b215ba459c93c1edef310bae645",
+   "dtype": "<U1",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_mito_higher/higher": {
+   "digest": "0aba6385dcf3c371699b7132b663526d2408ff9af5068dcb38e141c01b612b29",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_mito_higher/lower": {
+   "digest": "662378aef8faaf3a9eea64f3ec76a0c4c415e7f4f737a4be70c28ce28af370c3",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_top_20/flag": {
+   "digest": "9961bfd62e69f8f4cfd54dfb8bff6fe5a0c184d55048061434fd50f967200439",
+   "dtype": "|i1",
+   "shape": [
+    2700
+   ]
+  },
+  "pbmc3k/percent_top_20/group": {
+   "digest": "a0cb45b6b64bf43f5a2493a1f3e2ef522e3f5bc12779bfee2cfde664f0006287",
+   "dtype": "<U1",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_top_20/higher": {
+   "digest": "edb43e2753106b38cbc22228e1cdeae90b14d990df7209ac83358ab5ae0fe598",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/percent_top_20/lower": {
+   "digest": "93ca616af79310d9ba3169c350d2fe8b2274e7c5867b016e1eb98fa580d3bdde",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/total_counts_lower/flag": {
+   "digest": "015dfa9638cbf5c8e191c32cab2e64d662a3c3417ee2c8e736bdb71e9823305d",
+   "dtype": "|i1",
+   "shape": [
+    2700
+   ]
+  },
+  "pbmc3k/total_counts_lower/group": {
+   "digest": "7aee4442bd2aefdcf4c788b724dbd9bc6d43d709566f12536a6f754e2630262e",
+   "dtype": "<U1",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/total_counts_lower/higher": {
+   "digest": "a72ae95527690d3c5593a3af473e996a5a7f8ac7081f585b6a8105607c3130d2",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "pbmc3k/total_counts_lower/lower": {
+   "digest": "a3cc9d42957f9658ce7e42afb4d8ad54d3607edae661f0f50b37f31131e5ab4e",
+   "dtype": "<f8",
+   "shape": [
+    1
+   ]
+  },
+  "synthetic/log1p_genes_detected/flag": {
+   "digest": "3592de4f6c0fecbb198309612eba2358d004be8f4a909c2f3a46e656db56e6c2",
+   "dtype": "|i1",
+   "shape": [
+    500
+   ]
+  },
+  "synthetic/log1p_genes_detected/group": {
+   "digest": "ad65877072bc170d532614331b4d899f448f1ad98ace1c9587111c229b3e3b4d",
+   "dtype": "<U7",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/log1p_genes_detected/higher": {
+   "digest": "0ae4d8ce727c5aa4a8c5c0d591160aa50d7b10df864d3c71c84254bcd87c339d",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/log1p_genes_detected/lower": {
+   "digest": "7f4b604b5709870dfedb2a601ef22b18c17ec6c945518ef9bc50ebf0cb386ebc",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/log1p_total_counts/flag": {
+   "digest": "62f95fa9606e0ab87ca10dee89db47d88e0528344411e714e263a854e4ce486b",
+   "dtype": "|i1",
+   "shape": [
+    500
+   ]
+  },
+  "synthetic/log1p_total_counts/group": {
+   "digest": "93e1c0b354f2aedfda754638978a447d972d5739681ae900014124eb388056b7",
+   "dtype": "<U7",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/log1p_total_counts/higher": {
+   "digest": "e3302e63cfe8b641b926cd50ff821315c23bbb97a66d7111abfc8f9b70a0cc97",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/log1p_total_counts/lower": {
+   "digest": "168a546d07f8c0246767a846417643c7fa569de50e8bccf21859a8bf1fb9473c",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_mito_higher/flag": {
+   "digest": "702e849db59fbb22e7f41c8a5d534e156a4fda46c570bf7bdcb0e31a7b4540b3",
+   "dtype": "|i1",
+   "shape": [
+    500
+   ]
+  },
+  "synthetic/percent_mito_higher/group": {
+   "digest": "411603a55c024e27fd6611712e8eff71738e5de8c80de69d73d70e37d7620a09",
+   "dtype": "<U7",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_mito_higher/higher": {
+   "digest": "29c3edd38017eaf9b12684f41c74c221947babb0f8abb9f5d7187749c1e10fe1",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_mito_higher/lower": {
+   "digest": "a96af975bff9bea4d7997eec1f551c6cd73c8d4307887c060c46ebaa0f44168f",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_top_20/flag": {
+   "digest": "f303a5d482d4045761c46857379fdf771330f9ea2611cbfc2516e97092e8dcdc",
+   "dtype": "|i1",
+   "shape": [
+    500
+   ]
+  },
+  "synthetic/percent_top_20/group": {
+   "digest": "6a87a3b176fa555e99c6405bb9e2aeb4d5cf4b418b431c75891ec05a974d8f5b",
+   "dtype": "<U7",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_top_20/higher": {
+   "digest": "7c2a6579f1bc0ae7f1203195da3fd5bde142794ea9fecf1e7f39f9e38f4a1054",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/percent_top_20/lower": {
+   "digest": "8de53feea139d3b20680d8df98618ab0234755090f289cd092935e201cacdbad",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/total_counts_lower/flag": {
+   "digest": "62da14f04b1a18c9d2cfa5130b5d01d396ed246f6b153091cfdf2ea0e22db2bf",
+   "dtype": "|i1",
+   "shape": [
+    500
+   ]
+  },
+  "synthetic/total_counts_lower/group": {
+   "digest": "ab5693a4ff6f2fc91580316ca0e812871dbee553aadeae5eea8dff21e7c8edfe",
+   "dtype": "<U7",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/total_counts_lower/higher": {
+   "digest": "214933952e3e2d9e671999598de5d492b0222fc3df3a8e9d921390b82b4b481c",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  },
+  "synthetic/total_counts_lower/lower": {
+   "digest": "398cd6bb7bc31a4af214d158bc898694f47c6148d1bb5fb02dae14a117f31bb1",
+   "dtype": "<f8",
+   "shape": [
+    3
+   ]
+  }
+ },
+ "batch": {
+  "pbmc3k": null,
+  "synthetic": "batch"
+ },
+ "cases": {
+  "log1p_genes_detected": {
+   "metric": "log1p(detected)",
+   "nmads": 5.0,
+   "type": "both"
+  },
+  "log1p_total_counts": {
+   "metric": "log1p(sum)",
+   "nmads": 5.0,
+   "type": "both"
+  },
+  "percent_mito_higher": {
+   "metric": "subsets_Mito_percent (MT- genes)",
+   "nmads": 3.0,
+   "type": "higher"
+  },
+  "percent_top_20": {
+   "metric": "percent.top_20",
+   "nmads": 5.0,
+   "type": "both"
+  },
+  "total_counts_lower": {
+   "metric": "sum",
+   "nmads": 3.0,
+   "type": "lower"
+  }
+ },
+ "fixture_digests": {
+  "pbmc3k": "6566b9312f97756266a4b0e1fec5d82606a630ce55b1a429a616d03b52131579",
+  "synthetic": "ad7cb28a0480c507397b70d3d14b77cda161174a201f5c7a13d44167a9c28820"
+ },
+ "generator": "uv run --directory tests python -m fixtures.make_scater_reference",
+ "script": "fixtures/scater_outliers.R",
+ "versions": {
+  "R": "4.5.0",
+  "scuttle": "1.18.0"
+ }
+}

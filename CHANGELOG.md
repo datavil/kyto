@@ -42,6 +42,10 @@ arm64) and Windows (x86_64, ARM64); the GPU features are not in the wheels.
   `rank_genes_groups`, Scrublet, and `with_embedding` for scvi-tools and Harmony
   outputs. Results match scanpy on the reference fixtures within
   `tests/parity/tolerances.toml`; the differences are in `deviations.md`.
+- QC outliers by MADs: `qc.is_outlier(expr, n_mads, by=, side=, constant=)` flags
+  cells against the median and MAD of a metric, per sample with `by` (scater's
+  `isOutlier` with `constant=1.4826`, the best-practices book's with the default 1), and
+  `qc.percent_counts_in_top_genes(n)` matches scanpy's `pct_counts_in_top_N_genes`.
 - Data hand-off: Polars frames, NumPy arrays, SciPy matrices, `to_anndata`, and
   DLPack (`to_torch`, `__dlpack__`), each docstring stating its copies.
 - Coded errors (`KY-Exxx`, `docs/errors.md`) with a fix and close-match suggestions;

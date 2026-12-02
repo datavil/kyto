@@ -2,7 +2,8 @@
 //!
 //! Does: name the four source tags (`Column`, `Expression`, `Profile`, `Embedding`),
 //! plus `Qc`, a per-cell QC metric (task 6.1), `GeneQc`, a per-gene QC metric (task
-//! 6.13), `Feature`, a name not yet resolved to one of them (task 3.4), `GeneSymbol`, a
+//! 6.13), `Outlier`, an outlier flag by median absolute deviations (task 6.22),
+//! `Feature`, a name not yet resolved to one of them (task 3.4), `GeneSymbol`, a
 //! gene named by symbol and not yet resolved to its ID (task 3.9), and `Recompute`, a
 //! derived column computed again from its lineage (task 3.8); and say whether a source
 //! is metadata (a table column) or reads the matrix or an embedding.
@@ -13,6 +14,7 @@
 
 use crate::FeatureName;
 use crate::gene_qc_metric::GeneQcMetric;
+use crate::outlier::Outlier;
 use crate::qc_metric::QcMetric;
 
 /// The source tag of an expression leaf.
@@ -82,6 +84,11 @@ pub enum Source {
         /// The metric.
         metric: GeneQcMetric,
     },
+    /// Whether each cell's value of a numeric cell expression lies more than so many
+    /// MADs from the median of its group (task 6.22): what `is_outlier(...)` builds.
+    /// Cell axis only; a statistics pass over the cells reaching its step finds the
+    /// medians, so it is not metadata.
+    Outlier(Box<Outlier>),
     /// A derived column of this axis's table computed again from the lineage the store
     /// records for it (task 3.8, format.md §8), not read as stored: what
     /// `cell_column('n_genes').recompute()` builds. Valid after a step that changed

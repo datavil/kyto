@@ -78,7 +78,12 @@ pub(crate) fn push_down(mut plan: OptimizedPlan) -> OptimizedPlan {
 fn cell_filter(node: &OptimizedNode) -> Option<bool> {
     match &node.operation {
         Operation::Node(plan) => match &**plan {
-            Plan::Filter(filter) if filter.params().axis() == Axis::Cells => {
+            // A filter on an outlier flag (task 6.22) stays: its medians are over the
+            // cells reaching it.
+            Plan::Filter(filter)
+                if filter.params().axis() == Axis::Cells
+                    && plan.cell_scope() == CellScope::PerCell =>
+            {
                 Some(reads_genes(plan))
             }
             _ => None,

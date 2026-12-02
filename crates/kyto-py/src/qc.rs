@@ -1,15 +1,19 @@
-//! The QC metric constructors: `total_counts`, `genes_detected`, `total_counts_in`
-//! and `percent_counts_in`, each a `CellExpr` leaf (task 6.1), and `cells_detected`,
-//! `gene_total_counts`, `gene_mean_counts` and `percent_dropout`, each a `GeneExpr`
-//! leaf (task 6.13).
+//! The QC metric constructors: `total_counts`, `genes_detected`, `total_counts_in`,
+//! `percent_counts_in` (task 6.1) and `percent_counts_in_top_genes` (task 6.22), each a
+//! `CellExpr` leaf, `cells_detected`, `gene_total_counts`, `gene_mean_counts` and
+//! `percent_dropout`, each a `GeneExpr` leaf (task 6.13), and `is_outlier`, a boolean
+//! `CellExpr` flagging values far from their group's median (task 6.22).
 //!
-//! Does: build `kyto_core::CellExpr::qc` and `GeneExpr::qc` leaves, taking the gene
-//! set of the two gene-set metrics as a `GeneExpr` (`KY-E205` for anything else).
+//! Does: build `kyto_core::CellExpr::qc`, `GeneExpr::qc` and `CellExpr::is_outlier`
+//! leaves, taking the gene set of the two gene-set metrics as a `GeneExpr` and the
+//! expression `is_outlier` judges as a `CellExpr` (`KY-E205` for anything else).
 //! Does not: check the layer or the gene set's columns (`Atlas.resolve` and the plan
 //! do, at build), or compute the metrics (`kyto-algo`'s `qc`, when a plan reads them).
 
-use kyto_core::{CellExpr, GeneExpr, GeneQcMetric, QcMetric};
+use kyto_core::{CellExpr, GeneExpr, GeneQcMetric, OutlierSide, QcMetric};
+use kyto_error::KytoError;
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 use pyo3_stub_gen::derive::*;
 
 use crate::atlas::wrong_type;
@@ -187,6 +191,146 @@ pub fn percent_counts_in(
 ) -> PyResult<PyCellExpr> {
     let genes = gene_set(py, "percent_counts_in", genes)?;
     qc(py, layer, QcMetric::PercentCountsIn { genes })
+}
+
+/// Each cell's share of its counts in its ``n`` highest genes, in percent, as a
+/// ``CellExpr``.
+///
+/// scanpy's ``pct_counts_in_top_<n>_genes`` (``scanpy.pp.calculate_qc_metrics(...,
+/// percent_top=(n,))``): the sum of the cell's ``n`` highest values over its total
+/// count, times 100, computed when a plan reads it, over the genes present then, so it
+/// never goes stale. Summed in ``float64``. A cell with ``n`` or fewer genes
+/// detected has all its counts in its top ``n`` (scanpy raises when ``n`` exceeds the
+/// number of genes); a cell without counts gets ``NaN``, as scanpy's ``0 / 0``.
+///
+/// Parameters
+/// ----------
+/// n : int
+///     How many of the cell's highest values to sum, 1 or more (scanpy's
+///     ``percent_top`` entries, one expression each).
+/// layer : str or None, default=None
+///     The layer to read. ``None`` reads the plan's default layer
+///     (``Atlas.with_default_layer``).
+///
+/// Returns
+/// -------
+/// CellExpr
+///     A numeric expression that reads nothing until a plan using it runs.
+///
+/// Raises
+/// ------
+/// PlanError
+///     ``KY-E215`` if ``n`` is 0.
+///
+/// Examples
+/// --------
+/// >>> percent_counts_in_top_genes(50, layer="counts") < 60
+/// percent_counts_in_top_genes(50, layer='counts') < 60
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (n, /, *, layer = None))]
+#[gen_stub(override_return_type(type_repr = "CellExpr[Numeric]", imports = ()))]
+pub fn percent_counts_in_top_genes(
+    py: Python<'_>,
+    n: u64,
+    layer: Option<&str>,
+) -> PyResult<PyCellExpr> {
+    qc(py, layer, QcMetric::PercentCountsInTopGenes { n })
+}
+
+/// Whether each cell's value of ``expr`` is an outlier: more than ``n_mads`` median
+/// absolute deviations from the median, as a boolean ``CellExpr``.
+///
+/// The median and the MAD are taken over the cells reaching the step that reads the
+/// flag (one pass over them before the step), per group of the cell column ``by``.
+/// A value is an outlier when it is below ``median - n_mads * mad`` or above
+/// ``median + n_mads * mad`` (strictly), with ``mad = constant * median(|x - median|)``.
+/// This is scater's ``isOutlier(x, nmads=n_mads, type=side, batch=by)`` with
+/// ``constant=1.4826`` (R's ``mad``), and the scanpy workflow of the single-cell best
+/// practices book (``is_outlier(adata, metric, nmads)``, scipy's
+/// ``median_abs_deviation``) with the default ``constant=1``. Null and ``NaN`` values
+/// are left out of the medians and get a null flag, as do cells whose group is null
+/// (scater: ``NA``). A filter keeps only true rows (R9), so
+/// ``atlas.filter(~is_outlier(...))`` also drops cells with a null flag.
+///
+/// Parameters
+/// ----------
+/// expr : CellExpr
+///     The numeric cell expression to judge, such as ``total_counts().log1p()``. It
+///     may not hold ``is_outlier`` itself.
+/// n_mads : float
+///     How many MADs from the median a value must lie, 0 or more (the book uses 5,
+///     and 3 for the mitochondrial share; scater's default is 3).
+/// by : str or None, default=None
+///     A cell column (such as the sample) whose groups each get their own median and
+///     MAD (scater's ``batch``). ``None`` takes one median over every cell.
+/// side : {"both", "lower", "higher"}, default="both"
+///     Which values count: both tails, or only values below (``"lower"``) or above
+///     (``"higher"``) the median (scater's ``type``).
+/// constant : float, default=1.0
+///     The MAD's scale factor, above 0: ``1.0`` is scipy's ``median_abs_deviation``
+///     (the book), ``1.4826`` is R's ``mad`` (scater).
+///
+/// Returns
+/// -------
+/// CellExpr
+///     A boolean expression that reads nothing until a plan using it runs.
+///
+/// Raises
+/// ------
+/// ExpressionError
+///     ``KY-E205`` if ``expr`` is not a ``CellExpr``, not numeric, or holds
+///     ``is_outlier``.
+/// PlanError
+///     ``KY-E215`` if ``n_mads`` is negative or not finite, or ``constant`` is not a
+///     finite number above 0.
+/// ResolutionError
+///     ``KY-E214`` if ``side`` is not ``"both"``, ``"lower"`` or ``"higher"``.
+///
+/// Examples
+/// --------
+/// >>> is_outlier(total_counts().log1p(), 5, by="sample")
+/// is_outlier(total_counts().log1p(), 5.0, by='sample')
+/// >>> mitochondrial = gene_column("symbol").str.starts_with("MT-")
+/// >>> is_outlier(percent_counts_in(mitochondrial), 3, side="higher", constant=1.4826)
+/// is_outlier(percent_counts_in(gene_column('symbol').str.starts_with('MT-')), 3.0, side='higher', constant=1.4826)
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (expr, n_mads, /, *, by = None, side = "both", constant = 1.0))]
+#[gen_stub(override_return_type(type_repr = "CellExpr[Boolean]", imports = ()))]
+pub fn is_outlier(
+    py: Python<'_>,
+    #[gen_stub(override_type(type_repr = "_CellExprNumeric", imports = ()))] expr: &Bound<
+        '_,
+        PyAny,
+    >,
+    n_mads: f64,
+    by: Option<&str>,
+    #[gen_stub(override_type(type_repr = "typing.Literal[\"both\", \"lower\", \"higher\"]", imports = ("typing",)))]
+    side: &str,
+    constant: f64,
+) -> PyResult<PyCellExpr> {
+    let input = match expr.cast::<PyCellExpr>() {
+        Ok(expr) => expr.get().core().clone(),
+        Err(_) => {
+            return Err(to_py_err(
+                py,
+                &wrong_type("is_outlier", "a numeric CellExpr", expr),
+            ));
+        }
+    };
+    let Some(side) = OutlierSide::from_name(side) else {
+        let error = KytoError::InvalidChoice {
+            function: "is_outlier".to_owned(),
+            parameter: "side".to_owned(),
+            value: PyString::new(py, side).repr()?.to_string(),
+            accepted: vec!["both".to_owned(), "lower".to_owned(), "higher".to_owned()],
+        };
+        return Err(to_py_err(py, &error));
+    };
+    CellExpr::is_outlier(&input, n_mads, by.map(str::to_owned), side, constant)
+        .map(PyCellExpr::from_core)
+        .map_err(|error| to_py_err(py, &error))
 }
 
 /// The per-gene QC leaf of `metric` on `layer` (task 6.13).

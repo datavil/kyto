@@ -3,9 +3,12 @@
 //!
 //! Does: turn a gene-set predicate into a mask over the store's genes
 //! ([`GeneSet::read`], a metadata read of `genes.parquet`), and compute each cell's
-//! `total_counts`, `genes_detected`, `total_counts_in` or `percent_counts_in` from one
-//! layer's [`CellBlock`] ([`CellQc::evaluate`]), as `scanpy.pp.calculate_qc_metrics`
-//! defines them per cell. Sums are `f64` through the 5.3 row-sum kernel (same bits on
+//! `total_counts`, `genes_detected`, `total_counts_in`, `percent_counts_in` or
+//! `percent_counts_in_top_genes` (task 6.22) from one layer's [`CellBlock`]
+//! ([`CellQc::evaluate`]), as `scanpy.pp.calculate_qc_metrics` defines them per cell.
+//! A top-n share sums the row's n highest values in `f64`, highest first (so the bits
+//! depend only on the row's values), over the row's total; with n or fewer values,
+//! every value. Sums are `f64` through the 5.3 row-sum kernel (same bits on
 //! every ISA, R11); a gene-set sum is the same kernel over the row with the other genes'
 //! values set to zero, so a gene set of every gene gives the total's exact bits.
 //! On a GPU (task 9.10, [`CellQc::on_gpu`]) the row sums and nnz run through 9.2's
@@ -19,8 +22,8 @@
 //! (`with_cells`, `filter_cells`) with the gene set taken over the genes present at that
 //! step; kyto-algo re-exports it.
 //! Does not: pick the layer or check the predicate (the resolver does, at plan build),
-//! or compute scanpy's per-gene metrics, `log1p_` variants or
-//! `pct_counts_in_top_N_genes` (deviations.md).
+//! or compute scanpy's per-gene metrics or `log1p_` variants (deviations.md). The
+//! top-n selection runs on the host, also when the totals run on a GPU.
 
 use std::path::Path;
 
@@ -135,6 +138,7 @@ enum Computation {
     GenesDetected,
     TotalCountsIn(GeneSet),
     PercentCountsIn(GeneSet),
+    PercentCountsInTopGenes(usize),
 }
 
 /// A per-cell QC metric ready to compute on blocks of one layer.
@@ -175,6 +179,9 @@ impl CellQc {
             QcMetric::GenesDetected => Computation::GenesDetected,
             QcMetric::TotalCountsIn { .. } => Computation::TotalCountsIn(gene_set()),
             QcMetric::PercentCountsIn { .. } => Computation::PercentCountsIn(gene_set()),
+            QcMetric::PercentCountsInTopGenes { n } => {
+                Computation::PercentCountsInTopGenes(usize::try_from(*n).unwrap_or(usize::MAX))
+            }
         };
         Self {
             computation,
@@ -248,6 +255,30 @@ impl CellQc {
                         .collect(),
                 ))
             }
+            Computation::PercentCountsInTopGenes(n) => {
+                let totals = self.sums(block, None)?;
+                let mut row = Vec::new();
+                let top = indptr.windows(2).map(|range| {
+                    // A checked CellBlock's row pointer ascends and ends at its nnz.
+                    let range = range[0] as usize..range[1] as usize;
+                    row.clear();
+                    match block.data() {
+                        CellValues::F32(values) => {
+                            row.extend(values[range].iter().map(|&value| f64::from(value)));
+                        }
+                        CellValues::U32(values) => {
+                            row.extend(values[range].iter().map(|&value| f64::from(value)));
+                        }
+                    }
+                    top_sum(&mut row, *n)
+                });
+                // scanpy: (sum of the top n) / total_counts * 100 (0 / 0 is NaN).
+                Ok(QcValues::Float64(
+                    top.zip(&totals)
+                        .map(|(part, total)| part / total * 100.0)
+                        .collect(),
+                ))
+            }
         }
     }
 
@@ -302,6 +333,21 @@ impl CellQc {
         }
         Ok(sums)
     }
+}
+
+/// The sum of the `n` highest of `row` (all of them when it holds `n` or fewer),
+/// added highest first in `f64`, so the result depends only on the values (`row` is
+/// reordered).
+fn top_sum(row: &mut [f64], n: usize) -> f64 {
+    let descending = |a: &f64, b: &f64| b.total_cmp(a);
+    let top = if row.len() > n {
+        row.select_nth_unstable_by(n, descending);
+        &mut row[..n]
+    } else {
+        row
+    };
+    top.sort_unstable_by(descending);
+    top.iter().sum()
 }
 
 /// `values` with every value of a gene outside `set` replaced by `zero`, so the row-sum

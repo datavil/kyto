@@ -44,6 +44,8 @@ plan at the end of this page.
 | --- | --- | --- |
 | `sc.pp.calculate_qc_metrics(adata, qc_vars=["mt"])` | `atlas.with_cells(total_counts=qc.total_counts(), n_genes_by_counts=qc.genes_detected(), pct_counts_mt=qc.percent_counts_in(gene_column("symbol").str.starts_with("MT-")))` | Each metric is an expression you name; the gene set is a gene predicate, not a `var` column. |
 | `adata.var["n_cells_by_counts"]` from `calculate_qc_metrics` | `atlas.with_genes(n_cells_by_counts=qc.cells_detected())` | The gene metrics: `qc.cells_detected`, `qc.gene_total_counts`, `qc.gene_mean_counts`, `qc.percent_dropout`. |
+| `pct_counts_in_top_50_genes` from `calculate_qc_metrics(adata, percent_top=[50])` | `atlas.with_cells(pct_counts_in_top_50_genes=qc.percent_counts_in_top_genes(50))` | One expression per `n`; an `n` beyond the genes takes every gene (scanpy raises). |
+| The book's `is_outlier(adata, "log1p_total_counts", 5)`, per sample | `atlas.filter(~qc.is_outlier(qc.total_counts().log1p(), 5, by="sample"))` | Median and MAD over the cells reaching the step, per `by` group; `constant=1.4826` gives scater's `isOutlier`. |
 | `sc.pp.filter_cells(adata, min_genes=200)` | `atlas.filter(qc.genes_detected() >= 200)` | A cell predicate keeps cells. |
 | `sc.pp.filter_genes(adata, min_cells=3)` | `atlas.filter(qc.cells_detected() >= 3)` | A gene predicate keeps genes. |
 | `adata[adata.obs["pct_counts_mt"] < 5]` | `atlas.filter(cell_column("pct_counts_mt") < 5)` | No `__getitem__` (R4). `cell_col` and `gene_col` are short aliases of `cell_column` and `gene_column`. |

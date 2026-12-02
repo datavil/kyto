@@ -28,12 +28,14 @@ use serde::de::{self, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::expr::{
-    BinaryOp, CellExpr, Expr, ExprAxis, ExprNode, GeneAxis, Literal, NullTest, Operand, StrFunction,
+    BinaryOp, CellAxis, CellExpr, Expr, ExprAxis, ExprNode, GeneAxis, Literal, NullTest, Operand,
+    StrFunction,
 };
 use crate::expr_dtype::ExprDtype;
 use crate::expr_source::Source;
 use crate::feature_name::FeatureName;
 use crate::gene_qc_metric::GeneQcMetric;
+use crate::outlier::OutlierSide;
 use crate::qc_metric::QcMetric;
 use crate::schema::Axis;
 
@@ -95,8 +97,9 @@ pub enum ExprEntry {
         /// The name as written (`CD3E`, `log1p:CD3E`).
         name: String,
     },
-    /// `total_counts(layer=layer)`, `genes_detected(...)`, `total_counts_in(genes, ...)`
-    /// or `percent_counts_in(genes, ...)` (cell axis only, task 6.1).
+    /// `total_counts(layer=layer)`, `genes_detected(...)`, `total_counts_in(genes, ...)`,
+    /// `percent_counts_in(genes, ...)` (cell axis only, task 6.1) or
+    /// `percent_counts_in_top_genes(n, ...)` (task 6.22).
     Qc {
         /// The metric's constructor name.
         metric: QcMetricName,
@@ -104,6 +107,25 @@ pub enum ExprEntry {
         layer: Option<String>,
         /// The gene set, a gene expression (`null` for a metric without one).
         genes: Option<ExprJson>,
+        /// `percent_counts_in_top_genes`' number of genes (absent for the others).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        n: Option<u64>,
+    },
+    /// `is_outlier(input, n_mads, by=by, side=side, constant=constant)` (cell axis
+    /// only, task 6.22).
+    IsOutlier {
+        /// The numeric cell expression judged.
+        input: ExprJson,
+        /// How many MADs from the median.
+        #[serde(with = "float_text")]
+        n_mads: f64,
+        /// The cell column of the groups; `null` for one group of every cell.
+        by: Option<String>,
+        /// `both`, `lower` or `higher`.
+        side: OutlierSide,
+        /// The MAD's constant.
+        #[serde(with = "float_text")]
+        constant: f64,
     },
     /// `cells_detected(layer=layer)`, `gene_total_counts(...)`, `gene_mean_counts(...)`
     /// or `percent_dropout(...)` (gene axis only, task 6.13).
@@ -189,6 +211,7 @@ pub enum QcMetricName {
     GenesDetected,
     TotalCountsIn,
     PercentCountsIn,
+    PercentCountsInTopGenes,
 }
 
 /// A binary operator, written as its Python symbol.
@@ -333,11 +356,12 @@ impl ExprJson {
 /// The nodes of the expression nested in `entry` once expanded (a QC leaf's gene
 /// set, task 6.1), so it counts against the outer expression's budget too.
 fn nested_size(entry: &ExprEntry) -> u64 {
-    let ExprEntry::Qc {
-        genes: Some(genes), ..
-    } = entry
-    else {
-        return 0;
+    let genes = match entry {
+        ExprEntry::Qc {
+            genes: Some(genes), ..
+        } => genes,
+        ExprEntry::IsOutlier { input, .. } => input,
+        _ => return 0,
     };
     let mut expanded: Vec<u64> = Vec::with_capacity(genes.0.len());
     for entry in &genes.0 {
@@ -411,9 +435,23 @@ fn entry_of(node: &ExprNode, position: impl Fn(&Arc<ExprNode>) -> usize) -> Expr
                     QcMetric::GenesDetected => QcMetricName::GenesDetected,
                     QcMetric::TotalCountsIn { .. } => QcMetricName::TotalCountsIn,
                     QcMetric::PercentCountsIn { .. } => QcMetricName::PercentCountsIn,
+                    QcMetric::PercentCountsInTopGenes { .. } => {
+                        QcMetricName::PercentCountsInTopGenes
+                    }
                 },
                 layer: layer.clone(),
                 genes: metric.genes().map(ExprJson::from_expr),
+                n: match metric {
+                    QcMetric::PercentCountsInTopGenes { n } => Some(*n),
+                    _ => None,
+                },
+            },
+            Source::Outlier(outlier) => ExprEntry::IsOutlier {
+                input: ExprJson::from_expr(&outlier.input),
+                n_mads: outlier.n_mads,
+                by: outlier.by.clone(),
+                side: outlier.side,
+                constant: outlier.constant,
             },
             Source::GeneQc { layer, metric } => ExprEntry::GeneQc {
                 metric: *metric,
@@ -543,6 +581,7 @@ fn build_entry<A: ExprAxis>(
             metric,
             layer,
             genes,
+            n,
         } => {
             only_on(Axis::Cells, "qc")?;
             let genes = genes
@@ -551,12 +590,30 @@ fn build_entry<A: ExprAxis>(
                     genes.to_expr::<GeneAxis>(&format!("{context} entry {position}, genes"))
                 })
                 .transpose()?;
+            let needs_n = *metric == QcMetricName::PercentCountsInTopGenes;
+            if needs_n != n.is_some() {
+                return Err(invalid(if needs_n {
+                    "'n' is missing, and percent_counts_in_top_genes needs it".to_owned()
+                } else {
+                    "'n' is set, and only percent_counts_in_top_genes takes it".to_owned()
+                }));
+            }
             let metric = match (metric, genes) {
+                (QcMetricName::PercentCountsInTopGenes, None) => {
+                    QcMetric::PercentCountsInTopGenes {
+                        n: n.unwrap_or_default(),
+                    }
+                }
                 (QcMetricName::TotalCounts, None) => QcMetric::TotalCounts,
                 (QcMetricName::GenesDetected, None) => QcMetric::GenesDetected,
                 (QcMetricName::TotalCountsIn, Some(genes)) => QcMetric::TotalCountsIn { genes },
                 (QcMetricName::PercentCountsIn, Some(genes)) => QcMetric::PercentCountsIn { genes },
-                (QcMetricName::TotalCounts | QcMetricName::GenesDetected, Some(_)) => {
+                (
+                    QcMetricName::TotalCounts
+                    | QcMetricName::GenesDetected
+                    | QcMetricName::PercentCountsInTopGenes,
+                    Some(_),
+                ) => {
                     return Err(invalid(
                         "'genes' is set, and only total_counts_in and percent_counts_in take a gene set"
                             .to_owned(),
@@ -570,6 +627,23 @@ fn build_entry<A: ExprAxis>(
                 }
             };
             let expr = CellExpr::qc(layer.clone(), metric)?;
+            // Built on the cell axis (checked above); `A` is that axis.
+            Ok(Expr::with_depth(
+                expr.node().as_ref().clone(),
+                expr.dtype(),
+                expr.depth(),
+            ))
+        }
+        ExprEntry::IsOutlier {
+            input,
+            n_mads,
+            by,
+            side,
+            constant,
+        } => {
+            only_on(Axis::Cells, "is_outlier")?;
+            let input = input.to_expr::<CellAxis>(&format!("{context} entry {position}, input"))?;
+            let expr = CellExpr::is_outlier(&input, *n_mads, by.clone(), *side, *constant)?;
             // Built on the cell axis (checked above); `A` is that axis.
             Ok(Expr::with_depth(
                 expr.node().as_ref().clone(),

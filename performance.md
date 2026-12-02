@@ -2923,6 +2923,53 @@ gene-selection pushdown became plan task 12.14.
   - Each holds for before on the 0.1 store, after on the 0.2 store, and after reading the
     old 0.1 store.
 
+## Outlier QC by MADs (task 6.22)
+
+What was timed: per-cell QC metrics (total counts, genes detected, percent in the MT-
+genes and in the top 20 genes) and the sc-best-practices book's four outlier flags
+(log1p total counts, log1p genes detected and top-20 percent at 5 MADs, MT percent at
+3 MADs), from the file on disk to the per-cell table in memory.
+[`outlier_qc.py`](benchmarks/scanpy_workflow/outlier_qc.py): kyto runs one plan
+(`qc.is_outlier` x 4 and `qc.percent_counts_in_top_genes(20)` in one `with_cells`);
+scanpy reads the `.h5ad`, runs `calculate_qc_metrics` and the book's `is_outlier`. Both
+flag the same cells (281 on pbmc3k, 13,624 on the 100k data). Apple M4, 10 cores,
+Dec 2, 2026, with other sessions compiling (1-minute load 8.5 to 13.5).
+
+[`outlier_qc_rounds.py`](benchmarks/scanpy_workflow/outlier_qc_rounds.py): one run per arm and round, 5 interleaved rounds under the benchmark lock; each run gives
+both the whole process (wall and CPU from `wait4`, peak RSS) and the script's own clock
+without the imports (`time.perf_counter`, `time.process_time`), so the two always come
+from the same run. Medians. The machine was loaded by other sessions' gates (1-minute
+load 21 to 27 on 10 cores), so wall times are inflated and CPU times are the figures to
+compare:
+
+| Data | Arm | Process wall (s) | Process CPU (s) | Without imports, wall (s) | Without imports, CPU (s) | Peak RSS (MB) |
+|---|---|---|---|---|---|---|
+| pbmc3k | scanpy, 1 thread | 17.95 | 7.01 | 1.39 | 0.55 | 388 |
+| pbmc3k | kyto, 1 thread | 2.75 | 1.15 | 1.60 | 0.85 | 208 |
+| pbmc3k | kyto, all | 2.06 | 1.21 | 1.53 | 0.92 | 206 |
+| 100k x 20k | scanpy, 1 thread | 20.72 | 10.40 | 6.36 | 3.79 | 2,613 |
+| 100k x 20k | kyto, 1 thread | 13.53 | 5.60 | 13.02 | 5.33 | 327 |
+| 100k x 20k | kyto, all | 4.52 | 6.63 | 3.84 | 6.34 | 544 |
+
+An earlier `interleave.py` run at lower load (8.5 to 13.5; whole process only) gave the
+same order: pbmc3k kyto 0.61 s against scanpy 3.91 s on 1 thread; 100k kyto 3.71 s on 1
+thread and 1.66 s on all cores against scanpy 5.15 s; peak RSS 342 and 594 MB against
+2,813 MB. (A first draft of this section put that run's whole-process times beside an
+import-free loop run later at higher load and outside the lock; the two disagreed, so
+both columns now come from each run.)
+
+**Where kyto loses:** without the imports, on one thread, kyto uses about 1.5x scanpy's
+CPU time (0.85 s against 0.55 s on pbmc3k, 5.33 s against 3.79 s at 100k). The outlier
+flags need the whole column's median, so the step holding them gets a statistics pass
+(`CellScope::CrossCell`): the matrix is read and the metrics computed twice, once to
+gather each flag's values and once to apply. scanpy holds the matrix in memory (2.6 GB at
+100k against kyto's 0.33 GB) and reads it once. As a whole process kyto is faster on
+every row (scanpy's import costs about 2 to 3 s of CPU), and on all cores it is faster
+without imports too (3.84 s against 6.36 s wall at 100k). Not optimized here (speed work
+waits for M6); the options are to keep the gathered metric columns from the statistics
+pass for the apply pass (n_cells x 8 bytes per column), or to fuse the gather into the
+held store's first read.
+
 ## Reproducing
 
 Scripts and commands: [benchmarks/scanpy_workflow](benchmarks/scanpy_workflow/README.md).

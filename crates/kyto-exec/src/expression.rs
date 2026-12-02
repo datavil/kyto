@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use kyto_core::{ColumnDtype, ExprNode, Source};
+use kyto_core::{ColumnDtype, ExprNode, Outlier, Source};
 use kyto_error::KytoError;
 use polars::prelude::{DataFrame, DataType, IntoLazy, Series, col};
 
@@ -49,6 +49,24 @@ impl Prepared {
             columns,
             leaves,
         }
+    }
+
+    /// Its outlier leaves (task 6.22), in first-read order.
+    pub(crate) fn outliers(&self) -> impl Iterator<Item = &Outlier> {
+        self.leaves.iter().filter_map(|leaf| match leaf {
+            Source::Outlier(outlier) => Some(outlier.as_ref()),
+            _ => None,
+        })
+    }
+
+    /// Its leaves, then those of the expressions its outlier leaves judge (their group
+    /// columns are table columns, not leaves).
+    pub(crate) fn nested_leaves(&self) -> Vec<Source> {
+        let mut leaves = self.leaves.clone();
+        for outlier in self.outliers() {
+            leaves.extend(Prepared::new(outlier.input.node()).leaves);
+        }
+        leaves
     }
 
     /// The values over `frame`'s rows, `frame` holding the columns it reads and

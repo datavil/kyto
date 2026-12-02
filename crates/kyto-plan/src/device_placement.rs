@@ -37,7 +37,8 @@
 //!    Its operations are the QC metrics its expressions read (`total_counts`,
 //!    `genes_detected`, `total_counts_in`, `percent_counts_in`), each a kernel of its own,
 //!    plus the step's method (`with_cells`, `filter_cells`; no GPU kernel) when another
-//!    leaf reads the matrix or an embedding (a gene's values). So a step on a GPU
+//!    leaf reads the matrix or an embedding (a gene's values) or is an outlier flag
+//!    (6.22); `percent_counts_in_top_genes` (6.22) has no GPU kernel either. So a step on a GPU
 //!    computes its QC leaves there (9.2's row sums and nnz); the rest of the step (table
 //!    columns, the arithmetic joining the leaves, the filter itself) is host work on
 //!    the values copied back, as for any step. A step reading only table columns is a

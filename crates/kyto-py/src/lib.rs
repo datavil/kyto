@@ -68,6 +68,8 @@ fn _kyto(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(qc::genes_detected, module)?)?;
     module.add_function(wrap_pyfunction!(qc::total_counts_in, module)?)?;
     module.add_function(wrap_pyfunction!(qc::percent_counts_in, module)?)?;
+    module.add_function(wrap_pyfunction!(qc::percent_counts_in_top_genes, module)?)?;
+    module.add_function(wrap_pyfunction!(qc::is_outlier, module)?)?;
     module.add_function(wrap_pyfunction!(qc::cells_detected, module)?)?;
     module.add_function(wrap_pyfunction!(qc::gene_total_counts, module)?)?;
     module.add_function(wrap_pyfunction!(qc::gene_mean_counts, module)?)?;

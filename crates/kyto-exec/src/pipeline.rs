@@ -44,7 +44,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use kyto_core::{AtlasSchema, Axis, ColumnDtype, ExprNode, Source};
+use kyto_core::{AtlasSchema, Axis, CellExpr, ColumnDtype, ExprNode, Outlier, Source};
 use kyto_error::KytoError;
 use kyto_gpu::DeviceKernels;
 use kyto_plan::{
@@ -73,6 +73,7 @@ use crate::leiden::{self, ClusterStatistics};
 use crate::metacells::{self, MetacellStatistics};
 use crate::neighbors::{self, NeighborStatistics};
 use crate::operator::{Operator, kept_layers};
+use crate::outlier::{self, OutlierGroups, gathered_column};
 use crate::qc::{CellQc, GeneSet};
 use crate::recipe::Recipes;
 use crate::reduction::reduce_pass;
@@ -220,6 +221,18 @@ pub(crate) enum CellStage {
     Filter(Prepared),
     Take(Vec<String>),
     Columns(Vec<(String, Prepared, ColumnDtype)>),
+}
+
+impl CellStage {
+    /// Its distinct outlier leaves (task 6.22): their medians take a statistics pass.
+    fn outliers(&self) -> Vec<Outlier> {
+        let prepared: Vec<&Prepared> = match self {
+            Self::Filter(prepared) => vec![prepared],
+            Self::Take(_) => Vec::new(),
+            Self::Columns(columns) => columns.iter().map(|(_, prepared, _)| prepared).collect(),
+        };
+        outlier::distinct(prepared.into_iter().flat_map(Prepared::outliers).cloned())
+    }
 }
 
 /// One output of a physical plan, lowered to a scan and a chain of streamed operators.
@@ -476,6 +489,10 @@ impl Pipeline {
         let passes = self.stages.iter().fold(1_u64, |passes, stage| match stage {
             // One pass to find the cells reaching it (task 5.11).
             _ if stage.collects_cells() => passes.saturating_add(1),
+            // One pass for the medians of its outlier flags (task 6.22).
+            Stage::Cells(cell_stage, _) if !cell_stage.outliers().is_empty() => {
+                passes.saturating_add(1)
+            }
             Stage::Maps(_)
             | Stage::Cells(..)
             | Stage::Neighbors(_)
@@ -597,10 +614,30 @@ impl Pipeline {
                 }
                 Stage::Cells(cell_stage, gpu) => {
                     let embeddings = self.embedding_rows(position, &mut members, &statistics)?;
+                    // Outlier flags (task 6.22): one pass over the steps below gathers
+                    // each flag's values per group, for its limits.
+                    let outliers = cell_stage.outliers();
+                    let mut limits = Vec::new();
+                    if !outliers.is_empty() {
+                        let gather = tables.gather_step(&outliers, &embeddings, gpu.as_ref())?;
+                        let mut below = operators.clone();
+                        below.push(Operator::Cells(gather));
+                        let found = outlier::gather(
+                            &source(Arc::clone(&readers), &below, BTreeSet::new(), &held_store),
+                            &thread_pool,
+                            &outliers,
+                            &format!("{}/cells.parquet", self.store),
+                        )?;
+                        limits = outliers
+                            .into_iter()
+                            .zip(found.into_iter().map(Arc::new))
+                            .collect();
+                    }
                     operators.push(Operator::Cells(tables.cell_step(
                         cell_stage,
                         &embeddings,
                         gpu.as_ref(),
+                        &limits,
                     )?));
                     continue;
                 }
@@ -1306,9 +1343,14 @@ fn check_leaves(stages: &[Stage]) -> Result<(), KytoError> {
             Stage::Genes { kind, .. } => (kind.prepared(), false, "a gene step"),
             _ => continue,
         };
-        for leaf in prepared.iter().flat_map(|prepared| &prepared.leaves) {
+        for leaf in prepared
+            .iter()
+            .flat_map(|prepared| prepared.nested_leaves())
+        {
+            let leaf = &leaf;
             let supported = match leaf {
                 Source::Embedding { .. } => true,
+                Source::Outlier(_) => cells,
                 Source::Expression { layer, .. } | Source::Qc { layer, .. } => {
                     cells && layer.is_some() && is_block_leaf(leaf)
                 }
@@ -1335,8 +1377,9 @@ fn check_leaves(stages: &[Stage]) -> Result<(), KytoError> {
 /// computed the column ([`Recipes`]).
 fn substitute_recipes(stages: &mut [Stage], recipes: &mut Recipes<'_>) -> Result<(), KytoError> {
     let mut substitute = |prepared: &mut Prepared, axis: Axis| -> Result<(), KytoError> {
+        // `nested_leaves`: a `.recompute()` inside an outlier's input is one too (6.22).
         if prepared
-            .leaves
+            .nested_leaves()
             .iter()
             .any(|leaf| matches!(leaf, Source::Recompute { .. }))
         {
@@ -1469,11 +1512,12 @@ impl RunTables {
         stage: &CellStage,
         embeddings: &[(String, Arc<Rows>)],
         gpu: Option<&DeviceKernels>,
+        limits: &[(Outlier, Arc<OutlierGroups>)],
     ) -> Result<CellStep, KytoError> {
         let table = self.cells()?;
         Ok(match stage {
             CellStage::Filter(predicate) => CellStep::filter(
-                self.evaluation(predicate, embeddings, gpu)?,
+                self.evaluation(predicate, embeddings, gpu, limits)?,
                 table,
                 &self.store,
             ),
@@ -1488,7 +1532,7 @@ impl RunTables {
                     .map(|(name, prepared, dtype)| {
                         Ok((
                             name.clone(),
-                            self.evaluation(prepared, embeddings, gpu)?,
+                            self.evaluation(prepared, embeddings, gpu, limits)?,
                             *dtype,
                         ))
                     })
@@ -1498,6 +1542,35 @@ impl RunTables {
         })
     }
 
+    /// The step an outlier pass ends with (task 6.22): each of `outliers`' inputs as
+    /// `Float64` and group columns as text, under their [`gathered_column`] names.
+    fn gather_step(
+        &mut self,
+        outliers: &[Outlier],
+        embeddings: &[(String, Arc<Rows>)],
+        gpu: Option<&DeviceKernels>,
+    ) -> Result<CellStep, KytoError> {
+        let mut columns = Vec::new();
+        for (index, outlier) in outliers.iter().enumerate() {
+            let input = Prepared::new(outlier.input.node());
+            columns.push((
+                gathered_column(index, false),
+                self.evaluation(&input, embeddings, gpu, &[])?,
+                ColumnDtype::Float64,
+            ));
+            if let Some(by) = &outlier.by {
+                let by = Prepared::new(CellExpr::column(by.clone()).node());
+                columns.push((
+                    gathered_column(index, true),
+                    self.evaluation(&by, embeddings, gpu, &[])?,
+                    ColumnDtype::String,
+                ));
+            }
+        }
+        let table = self.cells()?;
+        Ok(CellStep::columns(columns, table, &self.store))
+    }
+
     /// How a block computes each leaf of `prepared` (its QC leaves on `gpu`, `None`:
     /// the CPU).
     fn evaluation(
@@ -1505,6 +1578,7 @@ impl RunTables {
         prepared: &Prepared,
         embeddings: &[(String, Arc<Rows>)],
         gpu: Option<&DeviceKernels>,
+        limits: &[(Outlier, Arc<OutlierGroups>)],
     ) -> Result<Evaluation, KytoError> {
         let store = self.store.clone();
         let leaves = prepared
@@ -1558,6 +1632,29 @@ impl RunTables {
                     Ok(CellLeaf::Embedding {
                         rows,
                         component: usize::try_from(*component).unwrap_or(usize::MAX),
+                    })
+                }
+                // An outlier flag with the limits its pass found (task 6.22).
+                Source::Outlier(outlier) => {
+                    let found = limits
+                        .iter()
+                        .find(|(known, _)| known == outlier.as_ref())
+                        .map(|(_, found)| Arc::clone(found))
+                        .ok_or_else(|| unexpected_leaf(leaf))?;
+                    let input = Prepared::new(outlier.input.node());
+                    let by = match &outlier.by {
+                        Some(by) => Some(Box::new(self.evaluation(
+                            &Prepared::new(CellExpr::column(by.clone()).node()),
+                            embeddings,
+                            gpu,
+                            &[],
+                        )?)),
+                        None => None,
+                    };
+                    Ok(CellLeaf::Outlier {
+                        input: Box::new(self.evaluation(&input, embeddings, gpu, &[])?),
+                        by,
+                        limits: found,
                     })
                 }
                 other => Err(unexpected_leaf(other)),
@@ -1764,7 +1861,11 @@ impl Pipeline {
             _ => Vec::new(),
         };
         let mut found: Vec<(String, Arc<Rows>)> = Vec::new();
-        for leaf in prepared.iter().flat_map(|prepared| &prepared.leaves) {
+        for leaf in prepared
+            .iter()
+            .flat_map(|prepared| prepared.nested_leaves())
+        {
+            let leaf = &leaf;
             if let Source::Embedding { name, .. } = leaf
                 && !found.iter().any(|(known, _)| known == name)
             {

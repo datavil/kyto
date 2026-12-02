@@ -31,6 +31,20 @@ tests = [
 ]
 reason = "6.1's Done-when; scanpy sums float32 values in float32, kyto in float64 (deviations.md 'QC metric dtypes')."
 
+[qc.top_genes]
+value = 5e-5
+kind = "relative"
+task = "6.22"
+tests = ["tests/test_outlier_qc.py"]
+reason = "pct_counts_in_top_<n>_genes of a float32 layer: scanpy sums the top values in float32, kyto in float64 (counts compare bit for bit); measured 1.9e-5 on pbmc3k, 1.1e-6 on synthetic (log1p layer)."
+
+[qc.outlier_limits]
+value = 1e-12
+kind = "relative"
+task = "6.22"
+tests = ["tests/test_outlier_qc.py"]
+reason = "scater's isOutlier limits against median -/+ n_mads * 1.4826 * MAD of kyto's metrics (R's median averages in long double, 80-bit on x86); measured equal on arm64; flags compare exactly."
+
 [normalize_log1p.values]
 value = 1e-6
 kind = "relative"

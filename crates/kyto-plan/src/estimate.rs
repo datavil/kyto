@@ -1100,6 +1100,32 @@ fn gene_qc_layers(plan: &Plan) -> u128 {
     layers.len() as u128
 }
 
+/// What an outlier flag's pass keeps per cell (task 6.22): the value (`f64`), its
+/// group's index (`u32`) and the value again while its group's median is taken.
+const OUTLIER_CELL_BYTES: u128 = 20;
+
+/// The outlier flags of a cell step (task 6.22): one gathered value per cell each.
+fn outlier_leaves(plan: &Plan) -> u128 {
+    let roots: Vec<&ExprNode> = match plan {
+        Plan::Filter(filter) => match filter.params().predicate() {
+            Predicate::Cells(predicate) => vec![predicate.node()],
+            Predicate::Genes(_) => Vec::new(),
+        },
+        Plan::WithColumns(with_columns) => match with_columns.params().columns() {
+            Columns::Cells(columns) => columns.iter().map(|(_, expr)| &**expr.node()).collect(),
+            Columns::Genes(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let mut count = 0_u128;
+    for root in roots {
+        for_each_leaf(root, &mut |source| {
+            count += u128::from(matches!(source, Source::Outlier(_)));
+        });
+    }
+    count
+}
+
 /// The leaves a statistics pass of a per-gene node holds at once (task 5.6,
 /// kyto-exec's `reduction.rs`): one per block in flight and the reduction tree's
 /// subtrees (at most `log2(n_blocks) + 1`), each a sum and a sum of squares per gene
@@ -1149,9 +1175,13 @@ fn statistics_bytes(node: &OptimizedNode, input: &PlanSchema) -> u128 {
                 Predicate::Genes(_) if plan.cell_scope() == CellScope::CrossCell => {
                     n_genes * (8 + 16 * gene_qc_layers(plan))
                 }
-                _ => 0,
+                Predicate::Cells(_) => n_cells * OUTLIER_CELL_BYTES * outlier_leaves(plan),
+                Predicate::Genes(_) => 0,
             },
-            Plan::WithColumns(_) => n_genes * 16 * gene_qc_layers(plan),
+            Plan::WithColumns(_) => {
+                n_genes * 16 * gene_qc_layers(plan)
+                    + n_cells * OUTLIER_CELL_BYTES * outlier_leaves(plan)
+            }
             Plan::CrossCell(cross_cell) => match cross_cell.params().op() {
                 CrossCellOp::Scale { .. } | CrossCellOp::HighlyVariableGenes { .. } => n_genes * 16,
                 CrossCellOp::Pca { n_components, .. } => {

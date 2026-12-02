@@ -69,6 +69,7 @@ mod neighbors_clusters;
 mod neighbors_exact;
 mod neighbors_gpu;
 mod operator;
+mod outlier;
 mod pca;
 mod pca_dense;
 mod pipeline;

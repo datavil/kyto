@@ -15,7 +15,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use kyto_core::{Axis, CellExpr, Expr, ExprAxis, ExprDtype, GeneExpr};
+use kyto_core::{Axis, CellExpr, Expr, ExprAxis, ExprDtype, GeneExpr, holds_outlier};
 use kyto_error::KytoError;
 
 use crate::node::{CellScope, LogicalNode, Transform};
@@ -75,6 +75,8 @@ impl LogicalNode for Filter {
     fn cell_scope(&self) -> CellScope {
         match &self.predicate {
             Predicate::Genes(predicate) if !predicate.is_metadata_only() => CellScope::CrossCell,
+            // An outlier flag needs the medians over every cell first (task 6.22).
+            Predicate::Cells(predicate) if holds_outlier(predicate.node()) => CellScope::CrossCell,
             Predicate::Cells(_) | Predicate::Genes(_) => CellScope::PerCell,
         }
     }

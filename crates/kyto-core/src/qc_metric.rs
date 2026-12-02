@@ -1,5 +1,6 @@
 //! Per-cell QC metrics as expression leaves (task 6.1): what `total_counts()`,
-//! `genes_detected()`, `total_counts_in(genes)` and `percent_counts_in(genes)` read.
+//! `genes_detected()`, `total_counts_in(genes)`, `percent_counts_in(genes)` and
+//! `percent_counts_in_top_genes(n)` (task 6.22) read.
 //!
 //! Does: name the metrics a [`crate::Source::Qc`] leaf computes from one layer of the
 //! cells' rows, and hold the gene set of the two gene-set metrics as a boolean
@@ -36,6 +37,13 @@ pub enum QcMetric {
         /// The gene set: a boolean predicate on gene-table columns.
         genes: GeneExpr,
     },
+    /// `100 * (sum of the cell's n highest values) / total_counts()`: scanpy's
+    /// `pct_counts_in_top_<n>_genes` (task 6.22; every gene when the cell has n genes
+    /// or fewer, `NaN` for a cell without counts).
+    PercentCountsInTopGenes {
+        /// How many of the cell's highest values, at least 1.
+        n: u64,
+    },
 }
 
 impl QcMetric {
@@ -46,13 +54,14 @@ impl QcMetric {
             Self::GenesDetected => "genes_detected",
             Self::TotalCountsIn { .. } => "total_counts_in",
             Self::PercentCountsIn { .. } => "percent_counts_in",
+            Self::PercentCountsInTopGenes { .. } => "percent_counts_in_top_genes",
         }
     }
 
     /// The gene set of a gene-set metric.
     pub fn genes(&self) -> Option<&GeneExpr> {
         match self {
-            Self::TotalCounts | Self::GenesDetected => None,
+            Self::TotalCounts | Self::GenesDetected | Self::PercentCountsInTopGenes { .. } => None,
             Self::TotalCountsIn { genes } | Self::PercentCountsIn { genes } => Some(genes),
         }
     }
@@ -60,7 +69,9 @@ impl QcMetric {
     /// The same metric over the gene set `genes` (a gene-set metric) or as it is.
     pub(crate) fn with_genes(&self, genes: GeneExpr) -> Self {
         match self {
-            Self::TotalCounts | Self::GenesDetected => self.clone(),
+            Self::TotalCounts | Self::GenesDetected | Self::PercentCountsInTopGenes { .. } => {
+                self.clone()
+            }
             Self::TotalCountsIn { .. } => Self::TotalCountsIn { genes },
             Self::PercentCountsIn { .. } => Self::PercentCountsIn { genes },
         }
@@ -72,9 +83,19 @@ impl CellExpr {
     /// default layer) when the plan is read. Numeric.
     ///
     /// # Errors
-    /// `KY-E205` if a gene-set metric's gene set is not a boolean expression (a
-    /// column of unknown dtype is accepted and checked when the plan is built).
+    /// - `KY-E205` if a gene-set metric's gene set is not a boolean expression (a
+    ///   column of unknown dtype is accepted and checked when the plan is built).
+    /// - `KY-E215` if `percent_counts_in_top_genes` is given `n = 0`.
     pub fn qc(layer: Option<String>, metric: QcMetric) -> Result<Self, KytoError> {
+        if let QcMetric::PercentCountsInTopGenes { n: 0 } = metric {
+            return Err(KytoError::InvalidArgument {
+                function: metric.function().to_owned(),
+                parameter: "n".to_owned(),
+                value: "0".to_owned(),
+                problem: "n counts the cell's highest values, so it must be at least 1".to_owned(),
+                accepted: "an integer, 1 or more".to_owned(),
+            });
+        }
         let mut depth = 1;
         if let Some(genes) = metric.genes() {
             if !matches!(genes.dtype(), ExprDtype::Boolean | ExprDtype::Unknown) {

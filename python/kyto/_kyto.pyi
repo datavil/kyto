@@ -60,7 +60,9 @@ __all__ = [
     "gene_total_counts",
     "genes_detected",
     "handoff_example",
+    "is_outlier",
     "percent_counts_in",
+    "percent_counts_in_top_genes",
     "percent_dropout",
     "plan_json_schema",
     "raise_error_example",
@@ -3908,6 +3910,74 @@ def handoff_example() -> tuple[polars.DataFrame, builtins.int, builtins.int]:
     buffers of `x` and `n`, so a test can check that Python sees the same memory.
     """
 
+def is_outlier(
+    expr: _CellExprNumeric,
+    n_mads: builtins.float,
+    /,
+    *,
+    by: builtins.str | None = None,
+    side: typing.Literal["both", "lower", "higher"] = "both",
+    constant: builtins.float = 1.0,
+) -> CellExpr[Boolean]:
+    r"""
+    Whether each cell's value of ``expr`` is an outlier: more than ``n_mads`` median
+    absolute deviations from the median, as a boolean ``CellExpr``.
+
+    The median and the MAD are taken over the cells reaching the step that reads the
+    flag (one pass over them before the step), per group of the cell column ``by``.
+    A value is an outlier when it is below ``median - n_mads * mad`` or above
+    ``median + n_mads * mad`` (strictly), with ``mad = constant * median(|x - median|)``.
+    This is scater's ``isOutlier(x, nmads=n_mads, type=side, batch=by)`` with
+    ``constant=1.4826`` (R's ``mad``), and the scanpy workflow of the single-cell best
+    practices book (``is_outlier(adata, metric, nmads)``, scipy's
+    ``median_abs_deviation``) with the default ``constant=1``. Null and ``NaN`` values
+    are left out of the medians and get a null flag, as do cells whose group is null
+    (scater: ``NA``). A filter keeps only true rows (R9), so
+    ``atlas.filter(~is_outlier(...))`` also drops cells with a null flag.
+
+    Parameters
+    ----------
+    expr : CellExpr
+        The numeric cell expression to judge, such as ``total_counts().log1p()``. It
+        may not hold ``is_outlier`` itself.
+    n_mads : float
+        How many MADs from the median a value must lie, 0 or more (the book uses 5,
+        and 3 for the mitochondrial share; scater's default is 3).
+    by : str or None, default=None
+        A cell column (such as the sample) whose groups each get their own median and
+        MAD (scater's ``batch``). ``None`` takes one median over every cell.
+    side : {"both", "lower", "higher"}, default="both"
+        Which values count: both tails, or only values below (``"lower"``) or above
+        (``"higher"``) the median (scater's ``type``).
+    constant : float, default=1.0
+        The MAD's scale factor, above 0: ``1.0`` is scipy's ``median_abs_deviation``
+        (the book), ``1.4826`` is R's ``mad`` (scater).
+
+    Returns
+    -------
+    CellExpr
+        A boolean expression that reads nothing until a plan using it runs.
+
+    Raises
+    ------
+    ExpressionError
+        ``KY-E205`` if ``expr`` is not a ``CellExpr``, not numeric, or holds
+        ``is_outlier``.
+    PlanError
+        ``KY-E215`` if ``n_mads`` is negative or not finite, or ``constant`` is not a
+        finite number above 0.
+    ResolutionError
+        ``KY-E214`` if ``side`` is not ``"both"``, ``"lower"`` or ``"higher"``.
+
+    Examples
+    --------
+    >>> is_outlier(total_counts().log1p(), 5, by="sample")
+    is_outlier(total_counts().log1p(), 5.0, by='sample')
+    >>> mitochondrial = gene_column("symbol").str.starts_with("MT-")
+    >>> is_outlier(percent_counts_in(mitochondrial), 3, side="higher", constant=1.4826)
+    is_outlier(percent_counts_in(gene_column('symbol').str.starts_with('MT-')), 3.0, side='higher', constant=1.4826)
+    """
+
 def percent_counts_in(
     genes: _GeneExprBoolean, /, *, layer: builtins.str | None = None
 ) -> CellExpr[Numeric]:
@@ -3946,6 +4016,45 @@ def percent_counts_in(
     >>> mitochondrial = gene_column("symbol").str.starts_with("MT-")
     >>> percent_counts_in(mitochondrial, layer="counts") < 5
     percent_counts_in(gene_column('symbol').str.starts_with('MT-'), layer='counts') < 5
+    """
+
+def percent_counts_in_top_genes(
+    n: builtins.int, /, *, layer: builtins.str | None = None
+) -> CellExpr[Numeric]:
+    r"""
+    Each cell's share of its counts in its ``n`` highest genes, in percent, as a
+    ``CellExpr``.
+
+    scanpy's ``pct_counts_in_top_<n>_genes`` (``scanpy.pp.calculate_qc_metrics(...,
+    percent_top=(n,))``): the sum of the cell's ``n`` highest values over its total
+    count, times 100, computed when a plan reads it, over the genes present then, so it
+    never goes stale. Summed in ``float64``. A cell with ``n`` or fewer genes
+    detected has all its counts in its top ``n`` (scanpy raises when ``n`` exceeds the
+    number of genes); a cell without counts gets ``NaN``, as scanpy's ``0 / 0``.
+
+    Parameters
+    ----------
+    n : int
+        How many of the cell's highest values to sum, 1 or more (scanpy's
+        ``percent_top`` entries, one expression each).
+    layer : str or None, default=None
+        The layer to read. ``None`` reads the plan's default layer
+        (``Atlas.with_default_layer``).
+
+    Returns
+    -------
+    CellExpr
+        A numeric expression that reads nothing until a plan using it runs.
+
+    Raises
+    ------
+    PlanError
+        ``KY-E215`` if ``n`` is 0.
+
+    Examples
+    --------
+    >>> percent_counts_in_top_genes(50, layer="counts") < 60
+    percent_counts_in_top_genes(50, layer='counts') < 60
     """
 
 def percent_dropout(*, layer: builtins.str | None = None) -> GeneExpr[Numeric]:

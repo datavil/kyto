@@ -11,6 +11,7 @@ mod feature_names;
 mod gene_qc_metrics;
 mod gene_symbols;
 mod missing_values;
+mod outlier;
 mod qc_metrics;
 mod resolve;
 mod schema_round_trip;

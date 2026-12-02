@@ -23,6 +23,7 @@
     "int64": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
     "uint_or_null": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
     "string_or_null": {"type": ["string", "null"]},
+    "float_or_text": {"anyOf": [{"type": "number"}, {"enum": ["NaN", "inf", "-inf"]}]},
     "number_or_null": {"type": ["number", "null"]},
     "strings": {"type": "array", "items": {"type": "string"}},
 
@@ -316,7 +317,7 @@
         "op": {
           "enum": [
             "column", "recompute", "gene_expression", "gene_symbol", "cell_profile", "embedding",
-            "feature", "qc", "gene_qc", "boolean", "int", "float", "string", "binary", "not",
+            "feature", "qc", "is_outlier", "gene_qc", "boolean", "int", "float", "string", "binary", "not",
             "starts_with", "ends_with", "is_null", "is_not_null", "log1p"
           ]
         }
@@ -328,6 +329,7 @@
         {"if": {"required": ["op"], "properties": {"op": {"const": "cell_profile"}}}, "then": {"$ref": "#/$defs/entry_cell_profile"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "embedding"}}}, "then": {"$ref": "#/$defs/entry_embedding"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "qc"}}}, "then": {"$ref": "#/$defs/entry_qc"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "is_outlier"}}}, "then": {"$ref": "#/$defs/entry_is_outlier"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "gene_qc"}}}, "then": {"$ref": "#/$defs/entry_gene_qc"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "boolean"}}}, "then": {"$ref": "#/$defs/entry_boolean"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "int"}}}, "then": {"$ref": "#/$defs/entry_int"}},
@@ -368,14 +370,28 @@
       "properties": {"op": true, "name": {"type": "string"}, "component": {"$ref": "#/$defs/uint"}}
     },
     "entry_qc": {
-      "description": "A QC metric (cell expressions only); genes is a gene expression selecting the gene set, null for a metric without one.",
+      "description": "A QC metric (cell expressions only); genes is a gene expression selecting the gene set, null for a metric without one; n is percent_counts_in_top_genes' number of genes, absent for the others.",
       "required": ["metric"],
       "additionalProperties": false,
       "properties": {
         "op": true,
-        "metric": {"enum": ["total_counts", "genes_detected", "total_counts_in", "percent_counts_in"]},
+        "metric": {"enum": ["total_counts", "genes_detected", "total_counts_in", "percent_counts_in", "percent_counts_in_top_genes"]},
         "layer": {"$ref": "#/$defs/string_or_null"},
-        "genes": {"type": ["array", "null"], "items": {"$ref": "#/$defs/expr_entry"}}
+        "genes": {"type": ["array", "null"], "items": {"$ref": "#/$defs/expr_entry"}},
+        "n": {"$ref": "#/$defs/uint"}
+      }
+    },
+    "entry_is_outlier": {
+      "description": "An outlier flag by median absolute deviations (cell expressions only): input is the numeric cell expression judged, by the cell column of the groups (null for one group).",
+      "required": ["input", "n_mads", "by", "side", "constant"],
+      "additionalProperties": false,
+      "properties": {
+        "op": true,
+        "input": {"type": "array", "items": {"$ref": "#/$defs/expr_entry"}},
+        "n_mads": {"$ref": "#/$defs/float_or_text"},
+        "by": {"$ref": "#/$defs/string_or_null"},
+        "side": {"enum": ["both", "lower", "higher"]},
+        "constant": {"$ref": "#/$defs/float_or_text"}
       }
     },
     "entry_gene_qc": {

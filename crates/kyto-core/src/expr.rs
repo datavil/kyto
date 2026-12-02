@@ -24,6 +24,8 @@ use kyto_error::KytoError;
 use crate::expr_dtype::ExprDtype;
 use crate::expr_source::Source;
 use crate::feature_name::FeatureName;
+use crate::outlier::OutlierSide;
+use crate::qc_metric::QcMetric;
 use crate::schema::Axis;
 
 mod sealed {
@@ -818,17 +820,35 @@ impl<A: ExprAxis> fmt::Display for Code<'_, A> {
                 write!(formatter, "feature({})", python_string(&name.to_string()))
             }
             ExprNode::Source(Source::Qc { layer, metric }) => {
-                write!(formatter, "{}(", metric.function())?;
+                let mut arguments = Vec::new();
                 if let Some(genes) = metric.genes() {
-                    write!(formatter, "{genes}")?;
+                    arguments.push(genes.to_string());
                 }
-                match (layer, metric.genes()) {
-                    (Some(layer), Some(_)) => {
-                        write!(formatter, ", layer={})", python_string(layer))
-                    }
-                    (Some(layer), None) => write!(formatter, "layer={})", python_string(layer)),
-                    (None, _) => formatter.write_str(")"),
+                if let QcMetric::PercentCountsInTopGenes { n } = metric {
+                    arguments.push(n.to_string());
                 }
+                if let Some(layer) = layer {
+                    arguments.push(format!("layer={}", python_string(layer)));
+                }
+                write!(formatter, "{}({})", metric.function(), arguments.join(", "))
+            }
+            ExprNode::Source(Source::Outlier(outlier)) => {
+                write!(
+                    formatter,
+                    "is_outlier({}, {}",
+                    outlier.input,
+                    python_float(outlier.n_mads)
+                )?;
+                if let Some(by) = &outlier.by {
+                    write!(formatter, ", by={}", python_string(by))?;
+                }
+                if outlier.side != OutlierSide::Both {
+                    write!(formatter, ", side={}", python_string(outlier.side.name()))?;
+                }
+                if outlier.constant != 1.0 {
+                    write!(formatter, ", constant={}", python_float(outlier.constant))?;
+                }
+                formatter.write_str(")")
             }
             ExprNode::Source(Source::GeneQc { layer, metric }) => match layer {
                 Some(layer) => write!(

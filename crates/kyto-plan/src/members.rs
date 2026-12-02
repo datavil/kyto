@@ -299,6 +299,7 @@ pub(crate) fn reads_genes(plan: &Plan) -> bool {
                 | Source::Expression { .. }
                 | Source::GeneSymbol { .. }
                 | Source::Qc { .. }
+                | Source::Outlier(_)
         );
     });
     found
@@ -335,6 +336,12 @@ fn expr_reads<A: ExprAxis>(expr: &Expr<A>, input: &PlanSchema, reads: &mut Membe
                 expr_reads(genes, input, reads);
             }
         }
+        // An outlier flag reads its group column; its input's leaves are visited too.
+        Source::Outlier(outlier) => {
+            if let Some(by) = &outlier.by {
+                reads.insert(Member::column(Axis::Cells, by.clone()));
+            }
+        }
         Source::Recompute { name } => {
             reads.insert(Member::column(A::AXIS, name.clone()));
             if let Some(lineage) = input
@@ -355,7 +362,8 @@ fn expr_reads<A: ExprAxis>(expr: &Expr<A>, input: &PlanSchema, reads: &mut Membe
 }
 
 /// Calls `visit` on each leaf of the tree under `root`, with a loop (trees are up to
-/// 1000 levels deep) that visits a shared subtree once.
+/// 1000 levels deep) that visits a shared subtree once. An outlier leaf (task 6.22) is
+/// visited, then the leaves of the expression it judges.
 pub(crate) fn for_each_leaf(root: &ExprNode, visit: &mut dyn FnMut(&Source)) {
     let mut seen: HashSet<*const ExprNode> = HashSet::new();
     let mut stack = vec![root];
@@ -364,7 +372,12 @@ pub(crate) fn for_each_leaf(root: &ExprNode, visit: &mut dyn FnMut(&Source)) {
             continue;
         }
         match node {
-            ExprNode::Source(source) => visit(source),
+            ExprNode::Source(source) => {
+                visit(source);
+                if let Source::Outlier(outlier) = source {
+                    stack.push(outlier.input.node());
+                }
+            }
             ExprNode::Literal(_) => {}
             ExprNode::Binary { left, right, .. } => {
                 stack.push(left);

@@ -1827,6 +1827,22 @@ Each cell's number of genes with a non-zero value, as a ``CellExpr``.
 genes_detected(layer='counts') >= 200
 ```
 
+### qc.is_outlier
+
+```python
+qc.is_outlier(expr: _CellExprNumeric, n_mads: float, /, *, by: str | None = None, side: Literal['both', 'lower', 'higher'] = 'both', constant: float = 1.0) -> CellExpr[Boolean]
+```
+
+Whether each cell's value of ``expr`` is an outlier: more than ``n_mads`` median absolute deviations from the median, as a boolean ``CellExpr``.
+
+```python
+>>> is_outlier(total_counts().log1p(), 5, by="sample")
+is_outlier(total_counts().log1p(), 5.0, by='sample')
+>>> mitochondrial = gene_column("symbol").str.starts_with("MT-")
+>>> is_outlier(percent_counts_in(mitochondrial), 3, side="higher", constant=1.4826)
+is_outlier(percent_counts_in(gene_column('symbol').str.starts_with('MT-')), 3.0, side='higher', constant=1.4826)
+```
+
 ### qc.percent_counts_in
 
 ```python
@@ -1839,6 +1855,19 @@ Each cell's percentage of counts in a gene set, as a ``CellExpr``.
 >>> mitochondrial = gene_column("symbol").str.starts_with("MT-")
 >>> percent_counts_in(mitochondrial, layer="counts") < 5
 percent_counts_in(gene_column('symbol').str.starts_with('MT-'), layer='counts') < 5
+```
+
+### qc.percent_counts_in_top_genes
+
+```python
+qc.percent_counts_in_top_genes(n: int, /, *, layer: str | None = None) -> CellExpr[Numeric]
+```
+
+Each cell's share of its counts in its ``n`` highest genes, in percent, as a ``CellExpr``.
+
+```python
+>>> percent_counts_in_top_genes(50, layer="counts") < 60
+percent_counts_in_top_genes(50, layer='counts') < 60
 ```
 
 ### qc.percent_dropout

@@ -63,7 +63,6 @@ use kyto_gpu::{Device, Devices};
 
 use crate::cross_cell::{CrossCellOp, HvgFlavor};
 use crate::device_placement::{DeviceRequest, Placement, operations, place};
-use crate::filter::Predicate;
 use crate::node::{CellScope, LogicalNode};
 use crate::optimize::{OptimizeOptions, Output, optimize};
 use crate::optimized_plan::{NodeLine, Operation, OptimizedNode, OptimizedPlan};
@@ -425,10 +424,8 @@ fn execution(
         Operation::Node(plan) => match plan.as_ref() {
             Plan::Scan(_) => streamed(0, true),
             Plan::WithDefaultLayer(_) | Plan::OnDevice(_) => held(Blocks::None),
-            Plan::Filter(filter) => match filter.params().predicate() {
-                Predicate::Cells(_) => streamed(0, true),
-                Predicate::Genes(_) => mapped(plan.cell_scope()),
-            },
+            // A cell filter with an outlier flag: one pass for its medians (task 6.22).
+            Plan::Filter(_) => mapped(plan.cell_scope()),
             Plan::SelectGenes(_) | Plan::TakeCells(_) | Plan::Sink(_) => streamed(0, true),
             Plan::MapElementwise(_) => mapped(plan.cell_scope()),
             Plan::CrossCell(cross_cell) => match cross_cell.params().op() {
@@ -448,8 +445,9 @@ fn execution(
                 };
                 match (metadata_only, with_columns.params().columns()) {
                     (true, _) => held(Blocks::InMemory),
-                    // Per cell: computed as the cell's block streams by.
-                    (false, Columns::Cells(_)) => streamed(0, true),
+                    // Per cell: computed as the cell's block streams by, after a pass
+                    // for the medians of its outlier flags, if any (task 6.22).
+                    (false, Columns::Cells(_)) => mapped(plan.cell_scope()),
                     // Per gene: sums over all cells, then a gene table column.
                     (false, Columns::Genes(_)) => streamed(1, false),
                 }

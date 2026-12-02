@@ -60,6 +60,18 @@ impl<'a> Recipes<'a> {
     ) -> Result<Arc<ExprNode>, KytoError> {
         Ok(match &**node {
             ExprNode::Source(Source::Recompute { name }) => self.recipe(name, axis)?,
+            // The expression an outlier flag judges may recompute a column (task 6.22).
+            ExprNode::Source(Source::Outlier(outlier)) => {
+                let input = outlier.input.node();
+                let new = self.substitute(input, Axis::Cells)?;
+                if Arc::ptr_eq(&new, input) {
+                    Arc::clone(node)
+                } else {
+                    Arc::new(ExprNode::Source(Source::Outlier(Box::new(
+                        outlier.with_input_node(new.as_ref().clone()),
+                    ))))
+                }
+            }
             ExprNode::Source(_) | ExprNode::Literal(_) => Arc::clone(node),
             ExprNode::Binary { op, left, right } => {
                 let new_left = self.substitute(left, axis)?;
