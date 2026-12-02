@@ -39,6 +39,7 @@ use crate::cluster::{Cluster, ClusterMethod};
 use crate::cross_cell::{CrossCellOp, HvgFlavor};
 use crate::device_placement::DeviceRequest;
 use crate::filter::Predicate;
+use crate::harmony::HarmonyIntegrate;
 use crate::map_elementwise::ElementwiseOp;
 use crate::metacells::Metacells;
 use crate::neighbors::{Metric, NeighborSearch, Neighbors};
@@ -209,6 +210,22 @@ enum Step {
         n_components: Option<u64>,
         n_metacells: u64,
         epochs: u64,
+        seed: u64,
+        into: String,
+    },
+    /// `harmony_integrate` (task 6.21).
+    HarmonyIntegrate {
+        key: String,
+        embedding: String,
+        n_clusters: Option<u64>,
+        theta: f64,
+        sigma: f64,
+        alpha: f64,
+        block_size: f64,
+        max_iter_harmony: u64,
+        max_iter_kmeans: u64,
+        epsilon_cluster: f64,
+        epsilon_harmony: f64,
         seed: u64,
         into: String,
     },
@@ -467,6 +484,38 @@ impl Step {
                     into,
                 }
             }
+            Plan::HarmonyIntegrate(node) => {
+                let HarmonyIntegrate {
+                    key,
+                    embedding,
+                    n_clusters,
+                    theta,
+                    sigma,
+                    alpha,
+                    block_size,
+                    max_iter_harmony,
+                    max_iter_kmeans,
+                    epsilon_cluster,
+                    epsilon_harmony,
+                    seed,
+                    into,
+                } = node.params().clone();
+                Self::HarmonyIntegrate {
+                    key,
+                    embedding,
+                    n_clusters,
+                    theta,
+                    sigma,
+                    alpha,
+                    block_size,
+                    max_iter_harmony,
+                    max_iter_kmeans,
+                    epsilon_cluster,
+                    epsilon_harmony,
+                    seed,
+                    into,
+                }
+            }
             Plan::Sink(node) => match node.params().clone() {
                 Sink::Zarr { path } => Self::SinkZarr { path },
                 Sink::H5ad { path } => Self::SinkH5ad { path },
@@ -498,6 +547,7 @@ impl Step {
             Self::Umap { .. } => "umap",
             Self::WithEmbedding { .. } => "with_embedding",
             Self::Metacells { .. } => "metacells",
+            Self::HarmonyIntegrate { .. } => "harmony_integrate",
             Self::Aggregate { .. } => "aggregate",
             Self::SinkZarr { .. } => "sink_zarr",
             Self::SinkH5ad { .. } => "sink_h5ad",
@@ -690,6 +740,35 @@ impl Step {
                 n_components,
                 n_metacells,
                 epochs,
+                seed,
+                into,
+            }),
+            Self::HarmonyIntegrate {
+                key,
+                embedding,
+                n_clusters,
+                theta,
+                sigma,
+                alpha,
+                block_size,
+                max_iter_harmony,
+                max_iter_kmeans,
+                epsilon_cluster,
+                epsilon_harmony,
+                seed,
+                into,
+            } => input.harmony_integrate(HarmonyIntegrate {
+                key,
+                embedding,
+                n_clusters,
+                theta,
+                sigma,
+                alpha,
+                block_size,
+                max_iter_harmony,
+                max_iter_kmeans,
+                epsilon_cluster,
+                epsilon_harmony,
                 seed,
                 into,
             }),

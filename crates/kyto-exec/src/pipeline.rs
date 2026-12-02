@@ -48,9 +48,9 @@ use kyto_core::{AtlasSchema, Axis, CellExpr, ColumnDtype, ExprNode, Outlier, Sou
 use kyto_error::KytoError;
 use kyto_gpu::DeviceKernels;
 use kyto_plan::{
-    Blocks, Cluster, Columns, CrossCellOp, Member, Members, Metacells, Metric, NeighborSearch,
-    Neighbors, Operation, PhysicalPlan, Plan, Predicate, Umap, WithEmbedding, centroids_name,
-    loadings_name,
+    Blocks, Cluster, Columns, CrossCellOp, HarmonyIntegrate, Member, Members, Metacells, Metric,
+    NeighborSearch, Neighbors, Operation, PhysicalPlan, Plan, Predicate, Umap, WithEmbedding,
+    centroids_name, loadings_name,
 };
 use kyto_store::{FloatValues, LayerReader, TableAxis, TileGrid, read_table};
 use polars::prelude::DataFrame;
@@ -66,9 +66,11 @@ use crate::cross_cell::{Accumulator, CrossCellKind, CrossCellStage, starts_with_
 use crate::elementwise::ElementwiseMaps;
 use crate::expression::Prepared;
 use crate::gene_steps::{GeneStepKind, Genes, collect_inputs, pass_layers};
+use crate::harmony::{self, HarmonyStatistics};
 use crate::held_input::HeldInput;
 use crate::held_store::HeldStore;
 use crate::hvg;
+use crate::hvg_pass::BatchColumn;
 use crate::leiden::{self, ClusterStatistics};
 use crate::metacells::{self, MetacellStatistics};
 use crate::neighbors::{self, NeighborStatistics};
@@ -78,7 +80,9 @@ use crate::qc::{CellQc, GeneSet};
 use crate::recipe::Recipes;
 use crate::reduction::reduce_pass;
 use crate::run_control::RunControl;
-use crate::run_members::{EmbeddingSource, GraphSource, Rows, StoredMembers, collect_cells};
+use crate::run_members::{
+    EmbeddingSource, GraphSource, Rows, StoredMembers, collect_cell_labels, collect_cells,
+};
 use crate::sink::SinkSpec;
 use crate::statistics::{GivenEmbedding, NodeStatistics, Statistics};
 use crate::umap::{self, UmapStatistics};
@@ -134,6 +138,19 @@ pub(crate) enum Stage {
     Embedding(EmbeddingStage),
     /// `metacells` (task 6.16), grouped in memory once its embedding is computed.
     Metacells(MetacellStage),
+    /// `harmony_integrate` (task 6.21), corrected in memory once its embedding is
+    /// computed, with the batch of each cell reaching it (one more pass).
+    Harmony(HarmonyStage),
+}
+
+/// A `harmony_integrate` node and where its embedding comes from.
+#[derive(Debug, Clone)]
+pub(crate) struct HarmonyStage {
+    /// The node's index in the optimized plan.
+    node: usize,
+    params: HarmonyIntegrate,
+    /// The embedding's source (resolved by `Pipeline::new`).
+    embedding: EmbeddingSource,
 }
 
 /// A `metacells` node and where its embedding comes from.
@@ -209,6 +226,8 @@ impl Stage {
             Self::Umap(stage) => stage.filtered,
             Self::Embedding(stage) => stage.filtered,
             Self::Metacells(stage) => stage.filtered,
+            // The pass that reads each cell's batch.
+            Self::Harmony(_) => true,
             _ => false,
         }
     }
@@ -499,7 +518,8 @@ impl Pipeline {
             | Stage::Cluster(_)
             | Stage::Umap(_)
             | Stage::Embedding(_)
-            | Stage::Metacells(_) => passes,
+            | Stage::Metacells(_)
+            | Stage::Harmony(_) => passes,
             // A held input (task 5.12) streams once more, to be held.
             Stage::CrossCell(cross_cell) => passes
                 .saturating_add(u64::from(cross_cell.passes))
@@ -578,7 +598,7 @@ impl Pipeline {
         let mut searched: BTreeMap<usize, Rows> = BTreeMap::new();
         // One pass over the steps so far, keeping only the cells (task 5.11): the
         // layers are read only if a cell step reads them.
-        let cells_pass = |operators: &[Operator]| {
+        let cells_source = |operators: &[Operator]| {
             let reads_layers = operators.iter().any(|operator| match operator {
                 Operator::Cells(step) => step.reads_layers(),
                 _ => false,
@@ -593,9 +613,17 @@ impl Pipeline {
                     .collect();
                 (Arc::new(Vec::new()), kept)
             };
-            collect_cells(
-                &source(readers, &operators, BTreeSet::new(), &held_store),
+            source(readers, &operators, BTreeSet::new(), &held_store)
+        };
+        let cells_pass =
+            |operators: &[Operator]| collect_cells(&cells_source(operators), &thread_pool);
+        // The same pass, with each cell's label in a cell column (task 6.21).
+        let labels_pass = |operators: &[Operator], batch: &BatchColumn| {
+            collect_cell_labels(
+                &cells_source(operators),
                 &thread_pool,
+                "harmony_integrate",
+                batch,
             )
         };
         let mut timings = BTreeMap::new();
@@ -853,6 +881,35 @@ impl Pipeline {
                     statistics
                         .nodes
                         .insert(stage.node, NodeStatistics::Metacells(Box::new(found)));
+                    continue;
+                }
+                Stage::Harmony(stage) => {
+                    let rows = members.rows(&stage.embedding, &statistics)?;
+                    let batch = BatchColumn {
+                        name: stage.params.key.clone(),
+                        table: tables.cells()?,
+                        store: self.store.clone(),
+                    };
+                    let (cells, labels) = labels_pass(&operators, &batch)?;
+                    let values = rows.take(&cells, "embedding", &stage.params.embedding)?;
+                    let values = match values {
+                        FloatValues::F32(values) => values,
+                        // harmonypy's core works in float32.
+                        #[allow(clippy::cast_possible_truncation)]
+                        FloatValues::F64(values) => {
+                            values.into_iter().map(|value| value as f32).collect()
+                        }
+                    };
+                    let result = thread_pool.install(|| {
+                        harmony::harmony(&values, rows.width, &labels, &stage.params, &control)
+                    })?;
+                    let found = HarmonyStatistics {
+                        cells: Arc::new(cells),
+                        result,
+                    };
+                    statistics
+                        .nodes
+                        .insert(stage.node, NodeStatistics::Harmony(Box::new(found)));
                     continue;
                 }
                 Stage::CrossCell(cross_cell) => cross_cell,
@@ -1249,6 +1306,11 @@ fn lower_node(
             params: node.params().clone(),
             embedding: EmbeddingSource::Pca { node: usize::MAX },
             filtered: false,
+        }))),
+        Plan::HarmonyIntegrate(node) => Ok(Some(Stage::Harmony(HarmonyStage {
+            node: index,
+            params: node.params().clone(),
+            embedding: EmbeddingSource::Pca { node: usize::MAX },
         }))),
         Plan::WithEmbedding(node) => Ok(Some(Stage::Embedding(EmbeddingStage {
             node: index,
@@ -1826,6 +1888,15 @@ fn resolve_members(
                 stage.filtered = *filtered;
                 let centroids = EmbeddingSource::Metacells { node: stage.node };
                 embeddings.insert(centroids_name(&stage.params.into), (centroids, false));
+            }
+            Stage::Harmony(stage) => {
+                let name = &stage.params.embedding;
+                let (source, _) = embeddings
+                    .get(name)
+                    .ok_or_else(|| missing("embedding", name, "harmony_integrate"))?;
+                stage.embedding = source.clone();
+                let corrected = EmbeddingSource::Harmony { node: stage.node };
+                embeddings.insert(stage.params.into.clone(), (corrected, false));
             }
             Stage::Maps(_) | Stage::Cells(..) | Stage::Genes { .. } => {}
         }

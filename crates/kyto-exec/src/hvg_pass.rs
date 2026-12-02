@@ -393,7 +393,7 @@ pub(crate) fn row_labels(
                     problem: format!("cell '{cell}' has no batch (null)"),
                     accepted: format!(
                         "a cell column without nulls; drop those cells first with \
-                         filter_cells(cell_column('{}').is_not_null())",
+                         filter(cell_column('{}').is_not_null())",
                         batch.name
                     ),
                 });

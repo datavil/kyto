@@ -39,6 +39,9 @@ pub enum ChainStep {
     /// `metacells` (task 6.16), into the cell column `metacells` (and the cell
     /// embedding `metacells_centroids`).
     Metacells,
+    /// `harmony_integrate` (task 6.21), into the cell embedding `X_pca_harmony`
+    /// (scanpy's `adjusted_basis`).
+    HarmonyIntegrate,
 }
 
 /// What a [`ChainStep`] writes.
@@ -61,6 +64,7 @@ impl ChainStep {
             Self::Leiden => "leiden",
             Self::Louvain => "louvain",
             Self::Metacells => "metacells",
+            Self::HarmonyIntegrate => "harmony_integrate",
         }
     }
 
@@ -75,13 +79,14 @@ impl ChainStep {
             Self::Leiden => "leiden",
             Self::Louvain => "louvain",
             Self::Metacells => "metacells",
+            Self::HarmonyIntegrate => "X_pca_harmony",
         }
     }
 
     fn written(self) -> Written {
         match self {
             Self::NormalizeTotal | Self::Log1p | Self::Scale => Written::Layer,
-            Self::Pca | Self::Umap => Written::Embedding,
+            Self::Pca | Self::Umap | Self::HarmonyIntegrate => Written::Embedding,
             Self::Leiden | Self::Louvain | Self::Metacells => Written::CellColumn,
         }
     }

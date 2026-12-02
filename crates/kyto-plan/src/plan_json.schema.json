@@ -43,7 +43,7 @@
           "enum": [
             "with_default_layer", "on", "filter_cells", "filter_genes", "select_genes", "take_cells",
             "normalize_total", "log1p", "scale", "highly_variable_genes", "pca", "with_cells",
-            "with_genes", "neighbors", "leiden", "louvain", "umap", "scrublet", "with_embedding", "metacells", "aggregate", "sink_zarr", "sink_h5ad"
+            "with_genes", "neighbors", "leiden", "louvain", "umap", "scrublet", "with_embedding", "metacells", "harmony_integrate", "aggregate", "sink_zarr", "sink_h5ad"
           ]
         }}}}}
       ]
@@ -85,6 +85,7 @@
         {"if": {"required": ["method"], "properties": {"method": {"const": "scrublet"}}}, "then": {"$ref": "#/$defs/scrublet"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "with_embedding"}}}, "then": {"$ref": "#/$defs/with_embedding"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "metacells"}}}, "then": {"$ref": "#/$defs/metacells"}},
+        {"if": {"required": ["method"], "properties": {"method": {"const": "harmony_integrate"}}}, "then": {"$ref": "#/$defs/harmony_integrate"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "aggregate"}}}, "then": {"$ref": "#/$defs/aggregate"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "sink_zarr"}}}, "then": {"$ref": "#/$defs/sink"}},
         {"if": {"required": ["method"], "properties": {"method": {"const": "sink_h5ad"}}}, "then": {"$ref": "#/$defs/sink"}}
@@ -268,6 +269,27 @@
         "epochs": {"$ref": "#/$defs/uint", "description": "1 to 25 (KY-E215)."},
         "seed": {"$ref": "#/$defs/uint"},
         "into": {"type": "string", "description": "The cell column; the centroids go to the cell embedding <into>_centroids."}
+      }
+    },
+    "harmony_integrate": {
+      "description": "harmony_integrate: a cell embedding corrected for the batches of a cell column by Harmony (task 6.21).",
+      "required": ["key", "embedding", "n_clusters", "theta", "sigma", "alpha", "block_size", "max_iter_harmony", "max_iter_kmeans", "epsilon_cluster", "epsilon_harmony", "seed", "into"],
+      "additionalProperties": false,
+      "properties": {
+        "method": true,
+        "key": {"type": "string", "description": "The cell column naming each cell's batch."},
+        "embedding": {"type": "string"},
+        "n_clusters": {"$ref": "#/$defs/uint_or_null", "description": "At least 1, at most the cells reaching the node (KY-E215); null for min(round(n / 30), 100)."},
+        "theta": {"type": "number"},
+        "sigma": {"type": "number"},
+        "alpha": {"type": "number"},
+        "block_size": {"type": "number", "description": "In (0, 1] (KY-E215)."},
+        "max_iter_harmony": {"$ref": "#/$defs/uint", "description": "1 to 1000 (KY-E215)."},
+        "max_iter_kmeans": {"$ref": "#/$defs/uint", "description": "1 to 1000 (KY-E215)."},
+        "epsilon_cluster": {"type": "number"},
+        "epsilon_harmony": {"type": "number"},
+        "seed": {"$ref": "#/$defs/uint", "description": "At most 2^32 - 1 (KY-E215)."},
+        "into": {"type": "string", "description": "The cell embedding written."}
       }
     },
     "aggregate": {

@@ -456,7 +456,8 @@ fn execution(
             | Plan::Cluster(_)
             | Plan::Umap(_)
             | Plan::WithEmbedding(_)
-            | Plan::Metacells(_) => held(Blocks::InMemory),
+            | Plan::Metacells(_)
+            | Plan::HarmonyIntegrate(_) => held(Blocks::InMemory),
         },
     }
 }

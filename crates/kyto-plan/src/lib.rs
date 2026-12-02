@@ -10,7 +10,7 @@
 //! [`Filter`] (cells or genes), [`SelectGenes`], [`TakeCells`], [`MapElementwise`]
 //! (`normalize_total`, `log1p`), [`CrossCell`] (`scale`, `highly_variable_genes`, `pca`),
 //! [`WithColumns`], [`Neighbors`], [`Cluster`], [`WithEmbedding`] (task 6.11), [`Metacells`]
-//! (task 6.16, opt-in) and [`Sink`]. Each declares the axis it
+//! (task 6.16, opt-in), [`HarmonyIntegrate`] (task 6.21) and [`Sink`]. Each declares the axis it
 //! changes and whether it is per-cell or cross-cell ([`LogicalNode`]) and computes its
 //! output [`PlanSchema`] from its input's ([`Transform`]). `Plan::resolve` resolves an
 //! expression's names against the plan (task 3.5, R6). The read-only handles [`Table`],
@@ -45,6 +45,7 @@ mod estimate_tables;
 mod explain;
 mod filter;
 mod handles;
+mod harmony;
 mod map_elementwise;
 mod members;
 mod memory_limit;
@@ -89,6 +90,7 @@ pub use estimate_tables::{ASSUMED_CATEGORY_BYTES, ASSUMED_STRING_BYTES};
 pub use explain::{DeviceEntry, Explain, LogicalEntry, OptimizedEntry, OutputEntry};
 pub use filter::{Filter, Predicate};
 pub use handles::{EDGE_COLUMNS, Embedding, Estimate, Graph, Matrix, Modality, Table};
+pub use harmony::{HARMONY_MAX_ITERATIONS, HarmonyIntegrate};
 pub use kyto_gpu::{Device, Devices, WgpuBackend};
 pub use map_elementwise::{ElementwiseOp, MapElementwise};
 pub use members::{Member, Members, all_members};

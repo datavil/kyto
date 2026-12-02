@@ -34,6 +34,7 @@ use kyto_error::KytoError;
 use crate::cluster::Cluster;
 use crate::cross_cell::CrossCell;
 use crate::filter::Filter;
+use crate::harmony::HarmonyIntegrate;
 use crate::map_elementwise::MapElementwise;
 use crate::metacells::Metacells;
 use crate::neighbors::Neighbors;
@@ -83,6 +84,8 @@ pub enum Plan {
     WithEmbedding(Node<WithEmbedding>),
     /// Group cells into metacells by e-means (task 6.16, opt-in).
     Metacells(Node<Metacells>),
+    /// Correct a cell embedding for batch effects with Harmony (task 6.21).
+    HarmonyIntegrate(Node<HarmonyIntegrate>),
     /// Write the plan (the last node).
     Sink(Node<Sink>),
 }
@@ -124,6 +127,7 @@ impl Plan {
             Self::Umap(node) => of(node),
             Self::WithEmbedding(node) => of(node),
             Self::Metacells(node) => of(node),
+            Self::HarmonyIntegrate(node) => of(node),
             Self::Sink(node) => of(node),
         }
     }
@@ -144,6 +148,7 @@ impl Plan {
             Self::Umap(node) => &mut node.input,
             Self::WithEmbedding(node) => &mut node.input,
             Self::Metacells(node) => &mut node.input,
+            Self::HarmonyIntegrate(node) => &mut node.input,
             Self::Sink(node) => &mut node.input,
         }
     }
@@ -171,6 +176,9 @@ impl Plan {
                 left.params() == right.params()
             }
             (Self::Metacells(left), Self::Metacells(right)) => left.params() == right.params(),
+            (Self::HarmonyIntegrate(left), Self::HarmonyIntegrate(right)) => {
+                left.params() == right.params()
+            }
             (Self::Sink(left), Self::Sink(right)) => left.params() == right.params(),
             _ => false,
         }

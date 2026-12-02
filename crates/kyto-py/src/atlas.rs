@@ -21,8 +21,8 @@ use kyto_algo::RankGenesGroups;
 use kyto_core::{CellExpr, GeneIds};
 use kyto_error::KytoError;
 use kyto_plan::{
-    AggregateHow, ChainStep, Cluster, ClusterMethod, DeviceRequest, Explain, Metacells, Neighbors,
-    PhysicalOptions, Plan, Scrublet, Umap,
+    AggregateHow, ChainStep, Cluster, ClusterMethod, DeviceRequest, Explain, HarmonyIntegrate,
+    Metacells, Neighbors, PhysicalOptions, Plan, Scrublet, Umap,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
@@ -1343,6 +1343,184 @@ impl Atlas {
         self.derive(
             py,
             parameters.and_then(|parameters| self.plan.metacells(parameters)),
+        )
+    }
+
+    /// Correct a cell embedding for batch effects with Harmony (scanpy's
+    /// ``external.pp.harmony_integrate``, run natively).
+    ///
+    /// Adds the cell embedding ``into`` (``float32``, as wide as ``embedding``): the
+    /// cells of ``embedding`` corrected for the batches of the cell column ``key``, as
+    /// harmonypy 2 corrects them (``run_harmony`` with its defaults, the algorithm of R's
+    /// harmony 2). The cells are soft-clustered on the unit sphere with a penalty
+    /// that favours clusters mixing the batches; in each cluster a ridge regression on
+    /// the batches gives each batch a direction, and every cell moves against its
+    /// batch's directions, weighted by its cluster assignments. Rounds repeat until the
+    /// objective settles. Needs no extra package; scVI and scANVI stay with
+    /// ``with_embedding`` (task 6.11). The run holds the embedding in memory (cells x
+    /// components ``float32``, plus cells x ``n_clusters`` assignments and distances).
+    ///
+    /// Parameters
+    /// ----------
+    /// key : str
+    ///     The cell column naming each cell's batch (any type, compared as text; no
+    ///     nulls).
+    /// embedding : str or None, default=None
+    ///     The cell embedding corrected (scanpy's ``basis``); ``None`` for the one the
+    ///     latest ``pca`` of the plan wrote, else ``"X_pca"``.
+    /// n_clusters : int or None, default=None
+    ///     The number of soft clusters; ``None`` for ``min(round(n_cells / 30), 100)``.
+    /// theta : float, default=2.0
+    ///     The diversity penalty, the same for every batch (0 turns it off).
+    /// sigma : float, default=0.1
+    ///     The width of the soft clustering's kernel (positive).
+    /// alpha : float, default=0.2
+    ///     The ridge penalty of a batch in a cluster is ``alpha`` times its expected
+    ///     weight there.
+    /// block_size : float, default=0.05
+    ///     The share of the cells reassigned at once, in (0, 1].
+    /// max_iter_harmony : int, default=10
+    ///     The most correction rounds (1 to 1000).
+    /// max_iter_kmeans : int, default=4
+    ///     The most clustering rounds per correction (1 to 1000).
+    /// epsilon_cluster : float, default=1e-3
+    ///     The clustering stops when its objective changes by less than this
+    ///     (relative, over a window of 3 rounds).
+    /// epsilon_harmony : float, default=1e-2
+    ///     Harmony stops when a round lowers its objective by less than this
+    ///     (relative).
+    /// seed : int
+    ///     Seed of the initial centroids and the update order (R7, R11: the same seed
+    ///     gives the same embedding on any number of threads), 0 to 2^32 - 1. It draws
+    ///     what harmonypy's ``random_state`` draws on macOS.
+    /// into : str or None, default=None
+    ///     The cell embedding written; ``None`` for ``"X_pca_harmony"`` (scanpy's
+    ///     ``adjusted_basis``).
+    ///
+    /// Returns
+    /// -------
+    /// Atlas
+    ///     A new plan; this one is unchanged. Nothing is read or copied.
+    ///
+    /// Raises
+    /// ------
+    /// PlanError
+    ///     ``KY-E215``: an argument out of range (``n_clusters`` from 1 to the cells,
+    ///     ``theta``, ``alpha`` and the tolerances finite and not negative, ``sigma``
+    ///     positive, ``block_size`` in (0, 1], iterations from 1 to 1000, ``seed`` below
+    ///     2^32), an ``into`` that is not a valid embedding name, no ``embedding`` when
+    ///     no ``pca`` of the plan wrote one and it has no ``"X_pca"``; when the plan
+    ///     runs, a cell without a batch, a value that is not finite, or a default
+    ///     cluster count of 0 (fewer than 15 cells).
+    ///     ``KY-E220``: ``into`` is ``None`` and the plan already has the embedding
+    ///     ``"X_pca_harmony"``; pass ``into=`` to name the output.
+    /// MissingMemberError
+    ///     ``KY-E109``: ``embedding`` is not a cell embedding of the plan, or ``key``
+    ///     is not a cell column.
+    ///
+    /// Examples
+    /// --------
+    /// >>> atlas = scan(store).pca(layer="counts", into="pca", n_components=1, seed=0)
+    /// >>> atlas = atlas.with_cells(sample=cell_column("cell_id"))
+    /// >>> print(str(atlas.harmony_integrate("sample", seed=0)).splitlines()[0])
+    /// HARMONY "pca" by "sample" -> "X_pca_harmony" n_clusters=auto theta=2 sigma=0.1 alpha=0.2 block_size=0.05 max_iter_harmony=10 max_iter_kmeans=4 epsilon_cluster=0.001 epsilon_harmony=0.01 seed=0
+    #[pyo3(signature = (
+        key,
+        embedding = None,
+        /,
+        *,
+        n_clusters = None,
+        theta = None,
+        sigma = None,
+        alpha = None,
+        block_size = None,
+        max_iter_harmony = None,
+        max_iter_kmeans = None,
+        epsilon_cluster = None,
+        epsilon_harmony = None,
+        seed,
+        into = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn harmony_integrate(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        embedding: Option<&str>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None", imports = ()))]
+        n_clusters: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))] theta: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))] sigma: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))] alpha: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))]
+        block_size: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None", imports = ()))]
+        max_iter_harmony: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None", imports = ()))]
+        max_iter_kmeans: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))]
+        epsilon_cluster: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.float | None", imports = ()))]
+        epsilon_harmony: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.int", imports = ()))] seed: &Bound<
+            '_,
+            PyAny,
+        >,
+        into: Option<&str>,
+    ) -> PyResult<Self> {
+        const METHOD: &str = "harmony_integrate";
+        let defaults = HarmonyIntegrate::new(key, "X_pca");
+        let float = |parameter: &str, value, default: f64| {
+            chain::optional_float(py, METHOD, parameter, value)
+                .map(|value| value.unwrap_or(default))
+        };
+        let iterations = |parameter: &str, value, default: u64| {
+            chain::optional_integer(py, METHOD, parameter, value, 0)
+                .map(|value| value.unwrap_or(default))
+        };
+        let n_clusters = chain::optional_integer(py, METHOD, "n_clusters", n_clusters, 0)?;
+        let theta = float("theta", theta, defaults.theta)?;
+        let sigma = float("sigma", sigma, defaults.sigma)?;
+        let alpha = float("alpha", alpha, defaults.alpha)?;
+        let block_size = float("block_size", block_size, defaults.block_size)?;
+        let max_iter_harmony = iterations(
+            "max_iter_harmony",
+            max_iter_harmony,
+            defaults.max_iter_harmony,
+        )?;
+        let max_iter_kmeans =
+            iterations("max_iter_kmeans", max_iter_kmeans, defaults.max_iter_kmeans)?;
+        let epsilon_cluster = float("epsilon_cluster", epsilon_cluster, defaults.epsilon_cluster)?;
+        let epsilon_harmony = float("epsilon_harmony", epsilon_harmony, defaults.epsilon_harmony)?;
+        let seed = chain::integer(py, METHOD, "seed", seed, 0)?;
+        let parameters = (|| {
+            Ok::<_, KytoError>(HarmonyIntegrate {
+                embedding: self.plan.embedding_or_default(METHOD, embedding)?,
+                n_clusters,
+                theta,
+                sigma,
+                alpha,
+                block_size,
+                max_iter_harmony,
+                max_iter_kmeans,
+                epsilon_cluster,
+                epsilon_harmony,
+                seed,
+                into: self
+                    .plan
+                    .into_or_default(ChainStep::HarmonyIntegrate, into)?,
+                ..defaults
+            })
+        })();
+        self.derive(
+            py,
+            parameters.and_then(|parameters| self.plan.harmony_integrate(parameters)),
         )
     }
 

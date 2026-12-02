@@ -201,6 +201,10 @@ pub(crate) fn node_reads(plan: &Plan) -> Members {
         Plan::Metacells(node) => {
             reads.insert(Member::Embedding(node.params().embedding.clone()));
         }
+        Plan::HarmonyIntegrate(node) => {
+            reads.insert(Member::Embedding(node.params().embedding.clone()));
+            reads.insert(Member::CellColumn(node.params().key.clone()));
+        }
     }
     reads
 }
@@ -275,6 +279,9 @@ pub(crate) fn node_writes(plan: &Plan) -> Members {
             let into = &node.params().into;
             writes.insert(Member::CellColumn(into.clone()));
             writes.insert(Member::Embedding(centroids_name(into)));
+        }
+        Plan::HarmonyIntegrate(node) => {
+            writes.insert(Member::Embedding(node.params().into.clone()));
         }
     }
     writes

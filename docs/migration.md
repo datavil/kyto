@@ -68,6 +68,7 @@ plan at the end of this page.
 | AnnData / scanpy | kyto | Notes |
 | --- | --- | --- |
 | `sc.pp.pca(adata, n_comps=50)` | `atlas.pca(n_components=50, seed=0)` | scanpy's default `mask_var="highly_variable"` is `genes=gene_column("highly_variable")`, never implicit. |
+| `sc.external.pp.harmony_integrate(adata, "sample")` | `atlas.harmony_integrate("sample", seed=0)` | Native (no harmonypy needed): corrects the embedding the latest `pca` wrote, else `X_pca` (scanpy's `basis`), into `X_pca_harmony`; harmonypy's defaults, one batch column. `neighbors("X_pca_harmony")` then builds the graph on it. |
 | `sc.pp.neighbors(adata, n_neighbors=15)` | `atlas.neighbors(n_neighbors=15)` | Searches the embedding the latest `pca` wrote, else `X_pca` (scanpy's `use_rep`; name another as the first argument); writes the `distances` and `connectivities` graphs. |
 | `sc.tl.umap(adata)` | `atlas.umap(seed=0)` | Writes `X_umap`. |
 | `sc.tl.leiden(adata, resolution=1.0)` | `atlas.leiden(resolution=1.0, seed=0)` | Writes the cell column `leiden`. |

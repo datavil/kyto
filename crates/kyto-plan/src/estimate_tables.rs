@@ -128,7 +128,8 @@ fn node_tables(plan: &Plan) -> (bool, bool) {
         | Plan::Cluster(_)
         | Plan::Umap(_)
         | Plan::WithEmbedding(_)
-        | Plan::Metacells(_) => (false, false),
+        | Plan::Metacells(_)
+        | Plan::HarmonyIntegrate(_) => (false, false),
     }
 }
 

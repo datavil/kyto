@@ -1,8 +1,10 @@
 # scvi-tools and Harmony on a kyto atlas
 
-kyto has no deep-learning latent space and no batch correction of its own. It hands its
-data to the tools that have them and takes their outputs back with
-`Atlas.with_embedding` (task 6.11).
+kyto has no deep-learning latent space of its own. It hands its data to the tools that
+have one and takes their outputs back with `Atlas.with_embedding` (task 6.11). Harmony
+is also native since task 6.21: `atlas.harmony_integrate("sample", seed=0)` corrects the
+PCA in the plan, with harmonypy's results and no extra package (see the
+[migration guide](../migration.md)); the harmonypy round trip below still shows the hook.
 
 | File | What it is |
 |---|---|

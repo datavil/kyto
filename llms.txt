@@ -675,6 +675,21 @@ PCA "counts" -> "pca" n_components=1 seed=0
 SCAN "..." (2 cells x 3 genes)
 ```
 
+### Atlas.harmony_integrate
+
+```python
+Atlas.harmony_integrate(key: str, embedding: str | None = None, /, *, n_clusters: int | None = None, theta: float | None = None, sigma: float | None = None, alpha: float | None = None, block_size: float | None = None, max_iter_harmony: int | None = None, max_iter_kmeans: int | None = None, epsilon_cluster: float | None = None, epsilon_harmony: float | None = None, seed: int, into: str | None = None) -> Atlas
+```
+
+Correct a cell embedding for batch effects with Harmony (scanpy's ``external.pp.harmony_integrate``, run natively).
+
+```python
+>>> atlas = scan(store).pca(layer="counts", into="pca", n_components=1, seed=0)
+>>> atlas = atlas.with_cells(sample=cell_column("cell_id"))
+>>> print(str(atlas.harmony_integrate("sample", seed=0)).splitlines()[0])
+HARMONY "pca" by "sample" -> "X_pca_harmony" n_clusters=auto theta=2 sigma=0.1 alpha=0.2 block_size=0.05 max_iter_harmony=10 max_iter_kmeans=4 epsilon_cluster=0.001 epsilon_harmony=0.01 seed=0
+```
+
 ### Atlas.aggregate
 
 ```python

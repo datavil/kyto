@@ -86,6 +86,9 @@ dev = [
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.6",
     "mkdocstrings[python]>=0.29",
+    # Harmony reference (task 6.21): kyto's native harmony_integrate is compared with
+    # harmonypy (needs only NumPy, so it is a default dev dependency, unlike interop).
+    "harmonypy>=2.1; python_version >= '3.12' and (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
 # Interop hooks (task 6.11): the tools whose outputs `Atlas.with_embedding` reads back,
 # run on kyto's exports in tests/test_interop.py and docs/interop.md. Heavy (scvi-tools

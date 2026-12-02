@@ -247,6 +247,40 @@ The plan's `X_pca` held by `collect`; kyto's seconds are a `pull` of the label c
   thread count), parallel over the cells of a batch. 3.3 assignment passes against 25.
   Peak memory not measured (the held `n x d` embedding in `f64` plus `k x d` sums).
 
+## Harmony against harmonypy (task 6.21)
+
+A feature task (native `harmony_integrate`), not a speed task: times recorded as AGENTS.md
+asks, nothing tuned for speed (M6). Data: the 50-component PCA of the two tutorial
+samples (`s1d1`, `s1d3`, 17,041 cells, a donor batch effect) and that PCA tiled six
+times with 1% noise (102,246 cells, same two batches); harmonypy 2.1.0 (`run_harmony`,
+`ncores` = threads), kyto `harmony_integrate`, both harmonypy's defaults, seed 0.
+`benchmarks/scanpy_workflow/harmony.py` under `interleave.py`, 5 rounds, fresh processes,
+Apple M4 (4P+6E), Dec 2, 2026, **load average 23 to 49 (other agent sessions)**.
+Each arm has a `--load-only` twin (imports, data, batch labels; kyto also holds the
+imported PCA); Harmony's cost is the arm minus its twin. Medians:
+
+| Cells | Threads | harmonypy wall (s) | kyto wall (s) | kyto / harmonypy | harmonypy CPU (s) | kyto CPU (s) | harmonypy +RSS (MB) | kyto +RSS (MB) |
+|---|---|---|---|---|---|---|---|---|
+| 17,041 | 1 | 0.99 | 1.38 | 1.39 | 0.58 | 0.75 | +36 | +38 |
+| 17,041 | 10 | 0.65 | 1.11 | 1.72 | 0.78 | 0.87 | +34 | +35 |
+| 102,246 | 1 | 3.56 | 5.43 | 1.53 | 2.99 | 3.95 | +212 | +116 |
+| 102,246 | 10 | 1.08 | 2.12 | 1.96 | 3.41 | 4.62 | +212 | +121 |
+
+- **kyto loses on time**, 1.4x to 2.0x, more at 10 threads: it spreads less of the work
+  (at 102k, 10 threads cut kyto's wall 2.6x, harmonypy's 3.3x). Likely causes, not yet
+  profiled (the release `.so` is stripped): the block reassignment runs per run of one
+  batch's cells (few, short parallel tasks per block, 20 blocks per clustering round),
+  the seeding draws and picks serially per centroid, and the distances are per-cell
+  dot products where harmonypy calls one matrix product per round. A candidate for M6.
+- **kyto wins on Harmony's own memory** at 102k (+116 MB against +212 MB).
+- **Not Harmony's: `with_embedding` at scale.** Pulling a 102,246 x 50 embedding imported
+  with `with_embedding` through a plan took 4.4 s and peaked at 1.3 GB (the 20 MB
+  array; the load-only arms above hold it at 1.6 s and 1.56 GB peak). Harmony on kyto's
+  own `pca` does not take this path. Recorded as a follow-up of 6.11.
+
+Reproduce: `uv run python harmony.py prepare DIR`, then the `interleave.py` line in its
+docstring for each size and thread count, with `--load-only` twins.
+
 ## Approximate neighbours without lost cells (task 6.17)
 
 An accuracy fix, not a speed task (speed waits for M6, task 6.18); its time cost is

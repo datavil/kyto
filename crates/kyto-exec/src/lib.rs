@@ -38,7 +38,9 @@
 //! into a label column and a centroid embedding ([`MetacellStatistics`]; [`metacells`]
 //! on any rows). `aggregate` (task 6.19) writes a store whose cells are the groups of
 //! a cell column of another ([`aggregate_store`]: sums or means of a layer, the
-//! metacell centroids carried over).
+//! metacell centroids carried over). `harmony_integrate` (task 6.21) corrects a cell
+//! embedding for the batches of a cell column with Harmony ([`HarmonyStatistics`];
+//! [`harmony`] on any rows).
 //! Does not: build or optimize plans, or implement algorithms (see kyto-algo).
 //!
 //! `unsafe` is allowed here, only in kernels, each block with a `// SAFETY:` note.
@@ -55,6 +57,8 @@ mod elementwise;
 mod expression;
 mod gene_qc;
 mod gene_steps;
+mod harmony;
+mod harmony_random;
 mod held_input;
 mod held_store;
 mod hvg;
@@ -103,6 +107,7 @@ pub use connectivities::{
     ConnectivityGraph, MIN_K_DIST_SCALE, SMOOTH_K_ITERATIONS, SMOOTH_K_TOLERANCE, connectivities,
 };
 pub use gene_steps::Genes;
+pub use harmony::{HarmonyResult, HarmonyStatistics, harmony};
 pub use kernels::{KernelValue, Kernels, SUM_LANES, combine_lanes, log1p};
 pub use leiden::{ClusterStatistics, Clustering, cluster, partition_quality};
 pub use loess::loess_fitted;

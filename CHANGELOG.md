@@ -42,6 +42,10 @@ arm64) and Windows (x86_64, ARM64); the GPU features are not in the wheels.
   `rank_genes_groups`, Scrublet, and `with_embedding` for scvi-tools and Harmony
   outputs. Results match scanpy on the reference fixtures within
   `tests/parity/tolerances.toml`; the differences are in `deviations.md`.
+- Native Harmony batch integration, `harmony_integrate(key, embedding)` (task 6.21):
+  harmonypy 2.1's algorithm with its defaults, no extra package; the same corrected
+  embedding as harmonypy's macOS wheels to float32 rounding, the same bits at any
+  thread count.
 - QC outliers by MADs: `qc.is_outlier(expr, n_mads, by=, side=, constant=)` flags
   cells against the median and MAD of a metric, per sample with `by` (scater's
   `isOutlier` with `constant=1.4826`, the best-practices book's with the default 1), and

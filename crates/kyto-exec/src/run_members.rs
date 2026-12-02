@@ -26,6 +26,7 @@ use zarrs::storage::ReadableStorageTraits;
 
 use crate::block_stream::{StreamSource, Windows};
 use crate::cell_block_pool::CellBlockPool;
+use crate::hvg_pass::{BatchColumn, row_labels};
 use crate::statistics::{NodeStatistics, Statistics};
 
 /// Where an embedding comes from, at a step of the plan.
@@ -43,6 +44,8 @@ pub(crate) enum EmbeddingSource {
     Given { node: usize },
     /// The centroids of the `metacells` node at this index (task 6.16).
     Metacells { node: usize },
+    /// The corrected embedding of the `harmony_integrate` node at this index (6.21).
+    Harmony { node: usize },
 }
 
 impl EmbeddingSource {
@@ -51,9 +54,11 @@ impl EmbeddingSource {
         match self {
             Self::Stored { axis, .. } => *axis,
             Self::Loadings { .. } => Axis::Genes,
-            Self::Pca { .. } | Self::Umap { .. } | Self::Given { .. } | Self::Metacells { .. } => {
-                Axis::Cells
-            }
+            Self::Pca { .. }
+            | Self::Umap { .. }
+            | Self::Given { .. }
+            | Self::Metacells { .. }
+            | Self::Harmony { .. } => Axis::Cells,
         }
     }
 }
@@ -269,6 +274,11 @@ impl StoredMembers {
                     FloatValues::F32(found.centroid_rows()),
                 )
             }
+            (EmbeddingSource::Harmony { .. }, Some(NodeStatistics::Harmony(found))) => Rows::new(
+                Arc::clone(&found.cells),
+                found.result.width(),
+                FloatValues::F32(found.result.corrected().to_vec()),
+            ),
             _ => unreachable!("an embedding's producer runs before the steps that read it"),
         };
         Ok(Arc::new(rows))
@@ -311,7 +321,8 @@ fn source_node(source: &EmbeddingSource) -> Option<usize> {
         | EmbeddingSource::Loadings { node }
         | EmbeddingSource::Umap { node }
         | EmbeddingSource::Given { node }
-        | EmbeddingSource::Metacells { node } => Some(*node),
+        | EmbeddingSource::Metacells { node }
+        | EmbeddingSource::Harmony { node } => Some(*node),
     }
 }
 
@@ -346,5 +357,58 @@ where
             }
         }
         Ok(cells)
+    })
+}
+
+/// As [`collect_cells`], with each cell's label in `batch` (the block's computed column
+/// or the stored one, as text), for `function`'s messages.
+///
+/// # Errors
+/// Any error of the stream; `KY-E215` for a cell without a label (null); `KY-E113` if
+/// the column cannot be read as text.
+pub(crate) fn collect_cell_labels<S>(
+    source: &StreamSource<S>,
+    thread_pool: &rayon::ThreadPool,
+    function: &str,
+    batch: &BatchColumn,
+) -> Result<(Vec<u64>, Vec<String>), KytoError>
+where
+    S: ?Sized + ReadableStorageTraits + Send + Sync + 'static,
+{
+    let pool = CellBlockPool::new(source.window.get());
+    thread_pool.install(|| {
+        let (mut cells, mut labels) = (Vec::new(), Vec::new());
+        let mut windows = Windows::open(source, &pool)?;
+        while let Some(items) = windows.next_window() {
+            for item in items {
+                let block = item?;
+                let found =
+                    row_labels(function, batch, &block, block.cells.len()).map_err(|error| {
+                        match error {
+                            // Harmony names its batch column `key`, not `batch_key`.
+                            KytoError::InvalidArgument {
+                                function,
+                                value,
+                                problem,
+                                accepted,
+                                ..
+                            } => KytoError::InvalidArgument {
+                                function,
+                                parameter: "key".to_owned(),
+                                value,
+                                problem,
+                                accepted,
+                            },
+                            other => other,
+                        }
+                    })?;
+                labels.extend(found);
+                cells.extend_from_slice(&block.cells);
+                for (_, layer) in block.layers {
+                    pool.recycle(layer);
+                }
+            }
+        }
+        Ok((cells, labels))
     })
 }

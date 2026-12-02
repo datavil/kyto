@@ -530,6 +530,53 @@ fn apply(plan: &Plan, data: &mut Data) -> Result<(), String> {
                 .insert(params.name().to_owned(), (Axis::Cells, rows));
             Ok(())
         }
+        Plan::HarmonyIntegrate(node) => {
+            // A stand-in correction that depends on every cell present and its batch:
+            // each row minus the mean of its batch's rows.
+            let params = node.params();
+            let (_, rows) = data
+                .embeddings
+                .get(&params.embedding)
+                .ok_or_else(|| format!("missing embedding {}", params.embedding))?;
+            let labels = data
+                .cells
+                .column(&params.key)
+                .and_then(|column| column.cast(&DataType::String))
+                .map_err(|error| error.to_string())?;
+            let labels: Vec<Option<String>> = labels
+                .str()
+                .map_err(|error| error.to_string())?
+                .iter()
+                .map(|label| label.map(str::to_owned))
+                .collect();
+            if labels.iter().any(Option::is_none) {
+                return Err("a cell has no batch".to_owned());
+            }
+            let mut means: BTreeMap<&Option<String>, (Vec<f64>, f64)> = BTreeMap::new();
+            for (row, label) in rows.iter().zip(&labels) {
+                let entry = means
+                    .entry(label)
+                    .or_insert_with(|| (vec![0.0; row.len()], 0.0));
+                for (sum, value) in entry.0.iter_mut().zip(row) {
+                    *sum += value;
+                }
+                entry.1 += 1.0;
+            }
+            let corrected = rows
+                .iter()
+                .zip(&labels)
+                .map(|(row, label)| {
+                    let (sum, count) = &means[label];
+                    row.iter()
+                        .zip(sum)
+                        .map(|(value, sum)| value - sum / count)
+                        .collect()
+                })
+                .collect();
+            data.embeddings
+                .insert(params.into.clone(), (Axis::Cells, corrected));
+            Ok(())
+        }
         Plan::Metacells(node) => {
             // A stand-in grouping that depends on every cell present: each cell's rank
             // by the sum of its used components, cut into `n_metacells` groups; the

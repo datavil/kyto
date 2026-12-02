@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use kyto_plan::{GivenValues, HvgFlavor};
 
+use crate::harmony::HarmonyStatistics;
 use crate::leiden::ClusterStatistics;
 use crate::metacells::MetacellStatistics;
 use crate::neighbors::NeighborStatistics;
@@ -311,6 +312,9 @@ pub enum NodeStatistics {
     /// `metacells`: the e-means grouping of the cells reaching it (task 6.16; no
     /// statistics passes, it groups the embedding once its producer ran).
     Metacells(Box<MetacellStatistics>),
+    /// `harmony_integrate`: the corrected embedding of the cells reaching it (task
+    /// 6.21; no statistics passes, it corrects the embedding once its producer ran).
+    Harmony(Box<HarmonyStatistics>),
 }
 
 /// What a `with_embedding` node holds when the plan runs: its values, row `r` for the
