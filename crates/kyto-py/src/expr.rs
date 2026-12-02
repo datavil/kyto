@@ -622,6 +622,58 @@ pub fn gene_column(name: &str) -> PyGeneExpr {
     }
 }
 
+/// Alias of ``cell_column``: a column of the cell table, as a ``CellExpr``.
+///
+/// A short name, as Polars' ``pl.col``. It calls ``cell_column`` and returns the same
+/// expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+///
+/// Parameters
+/// ----------
+/// name : str
+///     The column name, as in ``cell_column``.
+///
+/// Returns
+/// -------
+/// CellExpr
+///     The expression ``cell_column(name)`` returns; nothing is read.
+///
+/// Examples
+/// --------
+/// >>> cell_col("n_genes") > 200
+/// cell_column('n_genes') > 200
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (name, /))]
+pub fn cell_col(name: &str) -> PyCellExpr {
+    cell_column(name)
+}
+
+/// Alias of ``gene_column``: a column of the gene table, as a ``GeneExpr``.
+///
+/// A short name, as Polars' ``pl.col``. It calls ``gene_column`` and returns the same
+/// expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+///
+/// Parameters
+/// ----------
+/// name : str
+///     The column name, as in ``gene_column``.
+///
+/// Returns
+/// -------
+/// GeneExpr
+///     The expression ``gene_column(name)`` returns; nothing is read.
+///
+/// Examples
+/// --------
+/// >>> gene_col("symbol").str.starts_with("MT-")
+/// gene_column('symbol').str.starts_with('MT-')
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (name, /))]
+pub fn gene_col(name: &str) -> PyGeneExpr {
+    gene_column(name)
+}
+
 /// The `KY-E209` check of an embedding component: a non-negative `int`, not a `bool`.
 fn component(constructor: &str, name: &str, value: &Bound<'_, PyAny>) -> Result<u64, KytoError> {
     let invalid = |got: String| KytoError::EmbeddingComponent {

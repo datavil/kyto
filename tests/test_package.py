@@ -57,6 +57,7 @@ EXPECTED_ALL = [
     "StaleColumnError",
     "StoreIOError",
     "StoreInputError",
+    "cell_col",  # alias of cell_column (7.11)
     "cell_column",
     "cell_embedding",
     "cell_profile",
@@ -64,6 +65,7 @@ EXPECTED_ALL = [
     "convert",
     "feature",
     "from_json",
+    "gene_col",  # alias of gene_column (7.11)
     "gene_column",
     "gene_embedding",
     "gene_expression",

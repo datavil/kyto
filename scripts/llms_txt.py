@@ -249,6 +249,43 @@ def _class_entries(node: ast.ClassDef, name: str) -> list[Entry]:
     return entries
 
 
+_ALIAS = re.compile(r"Alias of ``([\w.]+)``")
+
+
+def _aliases_after_originals(entries: list[Entry]) -> tuple[Entry, ...]:
+    """Entries in order, each alias (7.11) moved right after its original.
+
+    An alias is an entry whose docstring starts with ``Alias of ``name````, where the
+    name is another entry of the same list that is not an alias itself. The full name
+    stays canonical, so it comes first even where `__all__` sorts the alias before it.
+    Any other entry, a chained or self-referencing "alias" too, keeps its place, so no
+    entry is dropped or repeated.
+    """
+
+    def target(entry: Entry) -> str | None:
+        match = _ALIAS.match(entry.docstring)
+        return match.group(1) if match else None
+
+    originals = {entry.name for entry in entries if target(entry) is None}
+    aliases: dict[str, list[Entry]] = {}
+    moved: set[int] = set()
+    for index, entry in enumerate(entries):
+        name = target(entry)
+        if name is not None and name != entry.name and name in originals:
+            aliases.setdefault(name, []).append(entry)
+            moved.add(index)
+    ordered: list[Entry] = []
+    placed: set[str] = set()
+    for index, entry in enumerate(entries):
+        if index in moved:
+            continue
+        ordered.append(entry)
+        if entry.name not in placed:
+            placed.add(entry.name)
+            ordered.extend(aliases.get(entry.name, []))
+    return tuple(ordered)
+
+
 def sections() -> list[Section]:
     """The public surface, read from the sources, in the order the files list it.
 
@@ -291,8 +328,8 @@ def sections() -> list[Section]:
         ):
             classes.extend(_class_entries(node, node.name))
     return [
-        Section("Functions (`kyto`)", tuple(functions)),
-        Section("Plans, handles and expressions", tuple(classes)),
+        Section("Functions (`kyto`)", _aliases_after_originals(functions)),
+        Section("Plans, handles and expressions", _aliases_after_originals(classes)),
         Section("QC metrics (`kyto.qc`)", tuple(by_namespace["kyto.qc"])),
         Section(
             "Expression dtypes (`kyto.dtypes`)", tuple(by_namespace["kyto.dtypes"])

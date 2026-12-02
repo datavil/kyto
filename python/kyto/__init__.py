@@ -2,7 +2,9 @@
 
 The top level holds what task 7.1 lists (``scan``, ``convert``, ``from_json``, the
 expression constructors and the exception classes), ``concat`` (2.9) and the plan
-JSON checks of task 8.4 (``validate_plan``, ``plan_json_schema``). Everything else lives in a namespace:
+JSON checks of task 8.4 (``validate_plan``, ``plan_json_schema``), and the short aliases
+``cell_col`` and ``gene_col`` of ``cell_column`` and ``gene_column`` (7.11). Everything
+else lives in a namespace:
 ``kyto.qc`` (QC metric expressions), ``kyto.errors`` (the exception classes again),
 ``kyto.dtypes`` (expression dtype markers). ``__version__`` and these namespaces are
 module attributes, not in ``__all__``.
@@ -17,11 +19,13 @@ from kyto._kyto import (
     __version__ as __version__,
 )
 from kyto._kyto import (
+    cell_col,
     cell_column,
     cell_embedding,
     cell_profile,
     feature,
     from_json,
+    gene_col,
     gene_column,
     gene_embedding,
     gene_expression,
@@ -73,6 +77,7 @@ __all__ = [
     "StaleColumnError",
     "StoreIOError",
     "StoreInputError",
+    "cell_col",
     "cell_column",
     "cell_embedding",
     "cell_profile",
@@ -80,6 +85,7 @@ __all__ = [
     "convert",
     "feature",
     "from_json",
+    "gene_col",
     "gene_column",
     "gene_embedding",
     "gene_expression",

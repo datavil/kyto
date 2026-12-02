@@ -42,6 +42,7 @@ __all__ = [
     "Matrix",
     "Modality",
     "Table",
+    "cell_col",
     "cell_column",
     "cell_embedding",
     "cell_profile",
@@ -51,6 +52,7 @@ __all__ = [
     "error_example_text",
     "feature",
     "from_json",
+    "gene_col",
     "gene_column",
     "gene_embedding",
     "gene_expression",
@@ -647,6 +649,49 @@ class Atlas:
         Examples
         --------
         >>> atlas = scan(store).highly_variable_genes(layer="counts", n_top_genes=2)
+        >>> print(atlas)
+        HIGHLY_VARIABLE_GENES "counts" flavor=seurat n_top_genes=2
+        SCAN "..." (2 cells x 3 genes)
+        """
+    def hvg(
+        self,
+        *,
+        layer: builtins.str | None = None,
+        flavor: typing.Literal["seurat", "cell_ranger", "seurat_v3"] = "seurat",
+        n_top_genes: builtins.int | None = None,
+        batch_key: builtins.str | None = None,
+    ) -> Atlas:
+        r"""
+        Alias of ``Atlas.highly_variable_genes``: mark the highly variable genes.
+
+        A short name for the most-typed step. It calls ``highly_variable_genes`` with the
+        same arguments and builds the same plan, which ``explain()``, plan JSON and error
+        messages show by the full name.
+
+        Parameters
+        ----------
+        layer : str or None, default=None
+            As in ``highly_variable_genes``.
+        flavor : {"seurat", "cell_ranger", "seurat_v3"}, default="seurat"
+            As in ``highly_variable_genes``.
+        n_top_genes : int or None, default=None
+            As in ``highly_variable_genes``.
+        batch_key : str or None, default=None
+            As in ``highly_variable_genes``.
+
+        Returns
+        -------
+        Atlas
+            A new plan; this one is unchanged. Nothing is read or copied.
+
+        Raises
+        ------
+        PlanError, ResolutionError, MissingMemberError
+            As ``highly_variable_genes`` raises them.
+
+        Examples
+        --------
+        >>> atlas = scan(store).hvg(layer="counts", n_top_genes=2)
         >>> print(atlas)
         HIGHLY_VARIABLE_GENES "counts" flavor=seurat n_top_genes=2
         SCAN "..." (2 cells x 3 genes)
@@ -3418,6 +3463,29 @@ class Table:
         ['AAAC-1', 'AAAG-1']
         """
 
+def cell_col(name: builtins.str, /) -> CellExpr[Unknown]:
+    r"""
+    Alias of ``cell_column``: a column of the cell table, as a ``CellExpr``.
+
+    A short name, as Polars' ``pl.col``. It calls ``cell_column`` and returns the same
+    expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+
+    Parameters
+    ----------
+    name : str
+        The column name, as in ``cell_column``.
+
+    Returns
+    -------
+    CellExpr
+        The expression ``cell_column(name)`` returns; nothing is read.
+
+    Examples
+    --------
+    >>> cell_col("n_genes") > 200
+    cell_column('n_genes') > 200
+    """
+
 def cell_column(name: builtins.str, /) -> CellExpr[Unknown]:
     r"""
     A column of the cell table, as a ``CellExpr``.
@@ -3636,6 +3704,29 @@ def from_json(text: builtins.str, /) -> Atlas:
     Traceback (most recent call last):
         ...
     kyto.errors.PlanError: KY-E218: the plan JSON has version 2, but this kyto reads only version 1...
+    """
+
+def gene_col(name: builtins.str, /) -> GeneExpr[Unknown]:
+    r"""
+    Alias of ``gene_column``: a column of the gene table, as a ``GeneExpr``.
+
+    A short name, as Polars' ``pl.col``. It calls ``gene_column`` and returns the same
+    expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+
+    Parameters
+    ----------
+    name : str
+        The column name, as in ``gene_column``.
+
+    Returns
+    -------
+    GeneExpr
+        The expression ``gene_column(name)`` returns; nothing is read.
+
+    Examples
+    --------
+    >>> gene_col("symbol").str.starts_with("MT-")
+    gene_column('symbol').str.starts_with('MT-')
     """
 
 def gene_column(name: builtins.str, /) -> GeneExpr[Unknown]:

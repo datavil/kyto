@@ -59,6 +59,32 @@ Examples
 >>> cell_column("n_genes") > 200
 cell_column('n_genes') > 200
 
+### cell_col
+
+```python
+cell_col(name: str, /) -> CellExpr[Unknown]
+```
+
+Alias of ``cell_column``: a column of the cell table, as a ``CellExpr``.
+
+A short name, as Polars' ``pl.col``. It calls ``cell_column`` and returns the same
+expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+
+Parameters
+----------
+name : str
+    The column name, as in ``cell_column``.
+
+Returns
+-------
+CellExpr
+    The expression ``cell_column(name)`` returns; nothing is read.
+
+Examples
+--------
+>>> cell_col("n_genes") > 200
+cell_column('n_genes') > 200
+
 ### cell_embedding
 
 ```python
@@ -420,6 +446,32 @@ GeneExpr
 Examples
 --------
 >>> gene_column("symbol").str.starts_with("MT-")
+gene_column('symbol').str.starts_with('MT-')
+
+### gene_col
+
+```python
+gene_col(name: str, /) -> GeneExpr[Unknown]
+```
+
+Alias of ``gene_column``: a column of the gene table, as a ``GeneExpr``.
+
+A short name, as Polars' ``pl.col``. It calls ``gene_column`` and returns the same
+expression, which is shown by its full name (``repr``, ``explain()``, plan JSON).
+
+Parameters
+----------
+name : str
+    The column name, as in ``gene_column``.
+
+Returns
+-------
+GeneExpr
+    The expression ``gene_column(name)`` returns; nothing is read.
+
+Examples
+--------
+>>> gene_col("symbol").str.starts_with("MT-")
 gene_column('symbol').str.starts_with('MT-')
 
 ### gene_embedding
@@ -1219,6 +1271,46 @@ MissingMemberError
 Examples
 --------
 >>> atlas = scan(store).highly_variable_genes(layer="counts", n_top_genes=2)
+>>> print(atlas)
+HIGHLY_VARIABLE_GENES "counts" flavor=seurat n_top_genes=2
+SCAN "..." (2 cells x 3 genes)
+
+### Atlas.hvg
+
+```python
+Atlas.hvg(*, layer: str | None = None, flavor: Literal['seurat', 'cell_ranger', 'seurat_v3'] = 'seurat', n_top_genes: int | None = None, batch_key: str | None = None) -> Atlas
+```
+
+Alias of ``Atlas.highly_variable_genes``: mark the highly variable genes.
+
+A short name for the most-typed step. It calls ``highly_variable_genes`` with the
+same arguments and builds the same plan, which ``explain()``, plan JSON and error
+messages show by the full name.
+
+Parameters
+----------
+layer : str or None, default=None
+    As in ``highly_variable_genes``.
+flavor : {"seurat", "cell_ranger", "seurat_v3"}, default="seurat"
+    As in ``highly_variable_genes``.
+n_top_genes : int or None, default=None
+    As in ``highly_variable_genes``.
+batch_key : str or None, default=None
+    As in ``highly_variable_genes``.
+
+Returns
+-------
+Atlas
+    A new plan; this one is unchanged. Nothing is read or copied.
+
+Raises
+------
+PlanError, ResolutionError, MissingMemberError
+    As ``highly_variable_genes`` raises them.
+
+Examples
+--------
+>>> atlas = scan(store).hvg(layer="counts", n_top_genes=2)
 >>> print(atlas)
 HIGHLY_VARIABLE_GENES "counts" flavor=seurat n_top_genes=2
 SCAN "..." (2 cells x 3 genes)

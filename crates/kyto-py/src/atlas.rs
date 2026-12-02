@@ -754,6 +754,53 @@ impl Atlas {
         self.derive(py, plan)
     }
 
+    /// Alias of ``Atlas.highly_variable_genes``: mark the highly variable genes.
+    ///
+    /// A short name for the most-typed step. It calls ``highly_variable_genes`` with the
+    /// same arguments and builds the same plan, which ``explain()``, plan JSON and error
+    /// messages show by the full name.
+    ///
+    /// Parameters
+    /// ----------
+    /// layer : str or None, default=None
+    ///     As in ``highly_variable_genes``.
+    /// flavor : {"seurat", "cell_ranger", "seurat_v3"}, default="seurat"
+    ///     As in ``highly_variable_genes``.
+    /// n_top_genes : int or None, default=None
+    ///     As in ``highly_variable_genes``.
+    /// batch_key : str or None, default=None
+    ///     As in ``highly_variable_genes``.
+    ///
+    /// Returns
+    /// -------
+    /// Atlas
+    ///     A new plan; this one is unchanged. Nothing is read or copied.
+    ///
+    /// Raises
+    /// ------
+    /// PlanError, ResolutionError, MissingMemberError
+    ///     As ``highly_variable_genes`` raises them.
+    ///
+    /// Examples
+    /// --------
+    /// >>> atlas = scan(store).hvg(layer="counts", n_top_genes=2)
+    /// >>> print(atlas)
+    /// HIGHLY_VARIABLE_GENES "counts" flavor=seurat n_top_genes=2
+    /// SCAN "..." (2 cells x 3 genes)
+    #[pyo3(signature = (*, layer = None, flavor = "seurat", n_top_genes = None, batch_key = None))]
+    fn hvg(
+        &self,
+        py: Python<'_>,
+        layer: Option<&str>,
+        #[gen_stub(override_type(type_repr = "typing.Literal[\"seurat\", \"cell_ranger\", \"seurat_v3\"]", imports = ("typing",)))]
+        flavor: &str,
+        #[gen_stub(override_type(type_repr = "builtins.int | None", imports = ()))]
+        n_top_genes: Option<&Bound<'_, PyAny>>,
+        batch_key: Option<&str>,
+    ) -> PyResult<Self> {
+        self.highly_variable_genes(py, layer, flavor, n_top_genes, batch_key)
+    }
+
     /// Principal components of a layer (scanpy's ``pca``, implicit centring).
     ///
     /// Makes ``2 + PCA_POWER_ITERATIONS`` passes over the layer (a randomized block

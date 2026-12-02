@@ -166,6 +166,15 @@ error messages are held to the bar below, not the reference's).
 - Polars-style naming: full words, no abbreviations (`cell_index`, not `cell_idx`;
   `frame`, not `df`). Well-known terms are fine (`n`, `x`, `pca`, `knn`, `hvg`, `umap`,
   `qc`, `nnz`, `csr`). Polars frames are named `frame`.
+- **Aliases (decided by the user, Dec 2, 2026, task 7.11).** Full words stay the rule.
+  A short list of approved aliases may exist as thin delegates: `Atlas.hvg`
+  (`highly_variable_genes`), `kyto.cell_col` and `kyto.gene_col` (`cell_column`,
+  `gene_column`) and `Atlas.agg` (`aggregate`). An alias calls its original with the
+  same signature and is never a second implementation; the full name is canonical
+  everywhere the library prints a name (`explain()`, plan JSON, `repr`, errors,
+  provenance, `llms.txt` order). Each alias has its own stub, an "Alias of ..."
+  docstring and an example, and `tests/test_aliases.py` checks its signature against
+  the original's. A new alias needs the user's approval.
 - Rust: `rustfmt`, `clippy -D warnings`. Errors via `thiserror`, no `unwrap()` on
   user-controlled input. Functions return one type (use `Result`/enums, not
   shape-shifting). `unsafe` only in `kyto-exec` kernels and `kyto-gpu`, each block

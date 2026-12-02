@@ -46,7 +46,7 @@ plan at the end of this page.
 | `adata.var["n_cells_by_counts"]` from `calculate_qc_metrics` | `atlas.with_genes(n_cells_by_counts=qc.cells_detected())` | The gene metrics: `qc.cells_detected`, `qc.gene_total_counts`, `qc.gene_mean_counts`, `qc.percent_dropout`. |
 | `sc.pp.filter_cells(adata, min_genes=200)` | `atlas.filter(qc.genes_detected() >= 200)` | A cell predicate keeps cells. |
 | `sc.pp.filter_genes(adata, min_cells=3)` | `atlas.filter(qc.cells_detected() >= 3)` | A gene predicate keeps genes. |
-| `adata[adata.obs["pct_counts_mt"] < 5]` | `atlas.filter(cell_column("pct_counts_mt") < 5)` | No `__getitem__` (R4). |
+| `adata[adata.obs["pct_counts_mt"] < 5]` | `atlas.filter(cell_column("pct_counts_mt") < 5)` | No `__getitem__` (R4). `cell_col` and `gene_col` are short aliases of `cell_column` and `gene_column`. |
 | `adata[:, ["ENSG01", "ENSG02"]]` | `atlas.select_genes(["ENSG01", "ENSG02"])` | By gene ID; `take_cells` does the same for cell IDs. |
 | `sc.pp.scrublet(adata, batch_key="sample")` | `atlas.scrublet(batch_key="sample", seed=0)` | Adds the doublet score and call as cell columns. |
 
@@ -57,7 +57,7 @@ plan at the end of this page.
 | `adata.layers["counts"] = adata.X.copy()` | `atlas.with_default_layer("counts")` | Layers are never overwritten; the default layer is the one steps read when given no `layer=`. |
 | `sc.pp.normalize_total(adata, target_sum=1e4)` | `atlas.normalize_total(1e4)` | Writes the new layer `normalized` (`into=` names it otherwise). |
 | `sc.pp.log1p(adata)` | `atlas.log1p()` | Reads the layer the step before wrote, writes `log1p`; `layer=` and `into=` pick others. |
-| `sc.pp.highly_variable_genes(adata, n_top_genes=2000, batch_key="sample")` | `atlas.highly_variable_genes(n_top_genes=2000, batch_key="sample")` | Adds `highly_variable` and the flavour's statistics as gene columns. |
+| `sc.pp.highly_variable_genes(adata, n_top_genes=2000, batch_key="sample")` | `atlas.highly_variable_genes(n_top_genes=2000, batch_key="sample")` | Adds `highly_variable` and the flavour's statistics as gene columns. Short alias: `atlas.hvg(...)`. |
 | `adata[:, adata.var["highly_variable"]]` | `atlas.filter(gene_column("highly_variable"))` | |
 | `sc.pp.scale(adata, max_value=10)` | `atlas.scale(max_value=10)` | Writes `scaled`. |
 

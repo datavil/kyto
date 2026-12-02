@@ -57,6 +57,8 @@ fn _kyto(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<expr::PyGeneStringNamespace>()?;
     module.add_function(wrap_pyfunction!(expr::cell_column, module)?)?;
     module.add_function(wrap_pyfunction!(expr::gene_column, module)?)?;
+    module.add_function(wrap_pyfunction!(expr::cell_col, module)?)?;
+    module.add_function(wrap_pyfunction!(expr::gene_col, module)?)?;
     module.add_function(wrap_pyfunction!(expr::gene_expression, module)?)?;
     module.add_function(wrap_pyfunction!(expr::cell_profile, module)?)?;
     module.add_function(wrap_pyfunction!(expr::cell_embedding, module)?)?;

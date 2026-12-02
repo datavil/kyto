@@ -129,7 +129,7 @@ The gaps rated 7 or more against the single-cell best practices book (feature-ga
 
 Goal: a small, chainable surface where every method has one return type and a typed stub.
 
-Done (7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7, 7.8, 7.9, 7.10): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#7-python-api-kyto-py-pythonkyto).
+Done (7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7, 7.8, 7.9, 7.10, 7.11): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#7-python-api-kyto-py-pythonkyto).
 
 ## 8. Agent-friendliness
 
