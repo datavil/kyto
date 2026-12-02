@@ -4,6 +4,8 @@
 //! `metacells`, the build-time errors, the steps built on it (resolved against the new
 //! schema, genes removed below still removed), `explain` and the plan JSON across the
 //! aggregate, `rebase` onto a written store, `peek` refused and the staged estimate.
+//! Task 6.20: several `by` columns (`aggregate_by`): their schema, explain line, JSON
+//! and errors.
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
@@ -212,6 +214,79 @@ fn steps_after_it_resolve_against_the_groups() {
     // Another aggregate on top.
     let twice = plan.aggregate("sample", None, AggregateHow::Mean).unwrap();
     assert_eq!(twice.id().0, plan.id().0 + 1);
+}
+
+#[test]
+fn several_columns_group_by_their_combinations() {
+    let plan = metacells(&scan(), 2)
+        .aggregate_by(
+            &["sample", "metacells", "plate"],
+            Some("counts"),
+            AggregateHow::Sum,
+        )
+        .unwrap();
+    assert_eq!(
+        column_names(&plan),
+        ["cell_id", "sample", "metacells", "plate", "n_cells"]
+    );
+    let by: Vec<&str> = plan
+        .root()
+        .aggregated()
+        .unwrap()
+        .by()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(by, ["sample", "metacells", "plate"]);
+    // No centroids with several columns; the bound is the cells (plate is unbounded).
+    assert!(plan.schema().embeddings.is_empty());
+    let text = plan.to_string();
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .starts_with("AGGREGATE by=[\"sample\", \"metacells\", \"plate\"] \"counts\" how=sum"),
+        "{text}"
+    );
+    let json = plan.to_json();
+    assert!(
+        json.contains(r#""by":["sample","metacells","plate"]"#),
+        "{json}"
+    );
+    let back = Plan::from_json(&json).unwrap();
+    assert_eq!(*back, *plan);
+    // One column in a list is the single-column step.
+    let one = scan()
+        .aggregate_by(&["sample"], Some("counts"), AggregateHow::Sum)
+        .unwrap();
+    assert_eq!(
+        *one,
+        *scan()
+            .aggregate("sample", Some("counts"), AggregateHow::Sum)
+            .unwrap()
+    );
+}
+
+#[test]
+fn several_columns_errors_are_coded() {
+    let plan = scan();
+    let error = plan
+        .aggregate_by(&[], Some("counts"), AggregateHow::Sum)
+        .unwrap_err();
+    assert_eq!(error.code(), "KY-E215");
+    let error = plan
+        .aggregate_by(&["sample", "sample"], Some("counts"), AggregateHow::Sum)
+        .unwrap_err();
+    assert_eq!(error.code(), "KY-E215");
+    assert!(error.to_string().contains("sample"), "{error}");
+    let error = plan
+        .aggregate_by(&["sample", "score"], Some("counts"), AggregateHow::Sum)
+        .unwrap_err();
+    assert_eq!(error.code(), "KY-E215");
+    let error = plan
+        .aggregate_by(&["sample", "smaple"], Some("counts"), AggregateHow::Sum)
+        .unwrap_err();
+    assert_eq!(error.code(), "KY-E210");
 }
 
 #[test]

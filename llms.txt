@@ -693,10 +693,10 @@ HARMONY "pca" by "sample" -> "X_pca_harmony" n_clusters=auto theta=2 sigma=0.1 a
 ### Atlas.aggregate
 
 ```python
-Atlas.aggregate(by: str, *, layer: str | None = None, how: Literal['sum', 'mean'] = 'sum') -> Atlas
+Atlas.aggregate(by: str | Sequence[str], *, layer: str | None = None, how: Literal['sum', 'mean'] = 'sum') -> Atlas
 ```
 
-Aggregate the cells by a cell column: a new atlas whose cells are its groups.
+Aggregate the cells by one or more cell columns: a new atlas whose cells are the groups.
 
 ```python
 >>> atlas = scan(store).aggregate("cell_id", layer="counts")
@@ -734,6 +734,21 @@ Rank the genes of each group by a differential expression test (scanpy's ``rank_
 >>> frame = scan(store).rank_genes_groups("cell_id", layer="counts")
 >>> frame.collect_schema().names()
 ['group', 'gene_id', 'statistic', 'log_fold_change', 'p_value', 'adjusted_p_value']
+```
+
+### Atlas.differential_expression
+
+```python
+Atlas.differential_expression(condition: str, /, *, method: Literal['deseq2'] = 'deseq2', test: str, reference: str, covariates: Sequence[str] = (), layer: str | None = None, filter_by_expression: bool = True, min_count: float = 10.0, min_total_count: float = 15.0, large_n: float = 10.0, min_proportion: float = 0.7, alpha: float = 0.05, threads: int | None = None) -> polars.LazyFrame
+```
+
+Test a condition across pseudobulk samples: DESeq2's negative-binomial Wald test, as PyDESeq2.
+
+```python
+>>> samples = scan(store).aggregate("cell_id", layer="counts")
+>>> frame = samples.differential_expression("cell_id", test="c2", reference="c1")
+>>> frame.collect_schema().names()
+['gene_id', 'base_mean', 'log2_fold_change', 'log2_fold_change_se', 'statistic', 'p_value', 'adjusted_p_value']
 ```
 
 ### Atlas.on
@@ -2218,9 +2233,9 @@ class PlanError(KytoError, ValueError)
 A plan method is given an argument outside what it accepts, or cannot extend this plan.
 
 ```python
->>> error = PlanError("KY-E215", function="pca", parameter="n_components", value="0", problem="a PCA needs at least one component", accepted="an int from 1 to 2000")
+>>> error = PlanError("KY-E129", condition="condition", problem="2 samples for 2 coefficients leave no replicate to estimate a dispersion", fix="aggregate more samples per condition, or drop a covariate")
 >>> error.code
-'KY-E215'
+'KY-E129'
 >>> isinstance(error, ValueError)
 True
 ```

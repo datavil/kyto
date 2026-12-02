@@ -77,6 +77,10 @@ dev = [
     # Scrublet reference (task 6.12): scanpy's pp.scrublet finds its automatic
     # threshold with scikit-image's threshold_minimum.
     "scikit-image>=0.25; python_version >= '3.12' and (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    # Pseudobulk DE references (task 6.20): PyDESeq2 for the negative-binomial Wald
+    # test, decoupler's port of edgeR's filterByExpr for the gene filter.
+    "pydeseq2>=0.5; python_version >= '3.12' and (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    "decoupler>=2.0; python_version >= '3.12' and (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     # Plotting examples of docs/plotting.md (task 7.8), run as tests.
     "cellestial>=0.62.1; python_version >= '3.12' and (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     # Property tests of the Python API (task 10.1): random chains must not crash.

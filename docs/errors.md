@@ -30,7 +30,7 @@ Ranges:
 
 | Class | Builtin base | Raised when | Codes |
 | --- | --- | --- | --- |
-| `DuplicateIdError` | `ValueError` | Cell or gene IDs that must be unique are not. | [KY-E101](#ky-e101) |
+| `DuplicateIdError` | `ValueError` | Cell or gene IDs that must be unique are not. | [KY-E101](#ky-e101), [KY-E130](#ky-e130) |
 | `ResolutionError` | `ValueError` | A name or symbol does not resolve to exactly one feature. | [KY-E201](#ky-e201), [KY-E204](#ky-e204), [KY-E208](#ky-e208), [KY-E210](#ky-e210), [KY-E211](#ky-e211), [KY-E214](#ky-e214) |
 | `AxisError` | `TypeError` | An expression mixes the cells and genes axes (R5). | [KY-E202](#ky-e202) |
 | `RemovedFeatureError` | `ValueError` | A feature removed earlier in the plan is read again (R9). | [KY-E203](#ky-e203) |
@@ -46,7 +46,7 @@ Ranges:
 | `LayerDtypeError` | `TypeError` | A layer is read with a value dtype other than the one it stores. | [KY-E108](#ky-e108) |
 | `ExpressionError` | `TypeError` | An expression is given an operand, or used in a context, that it does not support. | [KY-E205](#ky-e205), [KY-E206](#ky-e206), [KY-E207](#ky-e207), [KY-E209](#ky-e209), [KY-E212](#ky-e212), [KY-E213](#ky-e213) |
 | `InputFileError` | `ValueError` | An input file given to convert has a format, encoding or value kyto cannot import. | [KY-E120](#ky-e120), [KY-E121](#ky-e121) |
-| `PlanError` | `ValueError` | A plan method is given an argument outside what it accepts, or cannot extend this plan. | [KY-E215](#ky-e215), [KY-E216](#ky-e216), [KY-E217](#ky-e217), [KY-E218](#ky-e218), [KY-E219](#ky-e219), [KY-E220](#ky-e220) |
+| `PlanError` | `ValueError` | A plan method is given an argument outside what it accepts, or cannot extend this plan. | [KY-E129](#ky-e129), [KY-E215](#ky-e215), [KY-E216](#ky-e216), [KY-E217](#ky-e217), [KY-E218](#ky-e218), [KY-E219](#ky-e219), [KY-E220](#ky-e220) |
 | `RunCancelledError` | `RuntimeError` | A run was cancelled before it finished (Ctrl-C, or its progress callback raised). | [KY-E503](#ky-e503) |
 | `NotImplementedYetError` | `NotImplementedError` | A documented method is not implemented yet in this kyto version; its task in the implementation plan adds it. | [KY-E601](#ky-e601) |
 
@@ -381,6 +381,31 @@ The groups of an aggregate step cannot become the cells of the aggregated atlas.
 - Fields:
     - `by` (str): The cell column grouped by. Example: `metacells`.
     - `problem` (str): Which group, and why it cannot be a cell. Example: `a group is named '' and a cell ID is never empty (format.md section 5.2)`.
+
+## KY-E129
+
+The samples of a pseudobulk test cannot be fitted (found when the plan runs).
+
+- Class: `PlanError`
+- Message: `differential_expression(condition='{condition}') cannot fit its samples: {problem}`
+- Hint: `to fit, {fix}`
+- Fields:
+    - `condition` (str): The cell column holding each sample's condition. Example: `condition`.
+    - `problem` (str): What in the samples or counts prevents the fit. Example: `2 samples for 2 coefficients leave no replicate to estimate a dispersion`.
+    - `fix` (str): How to change the samples or arguments. Example: `aggregate more samples per condition, or drop a covariate`.
+
+## KY-E130
+
+Two groups of a multi-column aggregate step have one name (their values joined with `_`).
+
+- Class: `DuplicateIdError`
+- Message: `aggregate(by=[{by}]) names two groups '{name}': the values ({first}) and ({second}) both join to it with '_'`
+- Hint: `the groups become cells, and cell IDs are unique: recode one of the columns before aggregate so no two combinations join to one name (with_cells(...) to replace '_' in its values, for example), or group by fewer columns`
+- Fields:
+    - `by` (str): The cell columns grouped by, quoted and joined with `, `. Example: `'sample', 'cell_type'`.
+    - `name` (str): The name both groups would take. Example: `s_1_T`.
+    - `first` (str): The first group's values, in `by` order. Example: `'s_1', 'T'`.
+    - `second` (str): The second group's values, in `by` order. Example: `'s', '1_T'`.
 
 ## KY-E201
 

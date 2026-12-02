@@ -3074,3 +3074,34 @@ to 98 s. The Rust tests' 1215 s to 792 s is mostly nextest: by itself, under a l
 the before run's, it took 914 s with the old ordering, and the run is now bounded by its
 longest test. The build (46 s) and the workspace clippy (19 s) recompiled crates that the
 before run found already built (7 s and 1 s), so the after run is not faster there.
+
+## Pseudobulk differential expression against PyDESeq2 (task 6.20)
+
+A feature task, not a speed task: times recorded as AGENTS.md asks, nothing tuned (M6).
+`benchmarks/scanpy_workflow/pseudobulk_de.py`: synthetic pseudobulk counts (two
+conditions, negative-binomial genes with a parametric dispersion trend, 10% changed,
+20,000 genes), each arm one process from start to result (imports, reading, edgeR's
+`filterByExpr`, the fit, the Wald test). kyto: `scan(...).differential_expression(...)`
+collected; PyDESeq2 0.7: decoupler's `filter_by_expr`, `deseq2()`, `summary()` with
+`n_cpus` as the threads. `interleave.py`, 3 rounds, Apple M4 (4P+6E), Dec 2, 2026,
+**load average 34 to 50 (other agent sessions)**, so CPU time is the steadier figure;
+one PyDESeq2 run per arm was dropped for a load swing.
+
+| Samples | Genes tested | Arm | Wall (s) | CPU (s) | Peak RSS (MB) |
+| --- | --- | --- | --- | --- | --- |
+| 20 | 12,924 | PyDESeq2, 1 CPU | 56.7 | 22.0 | 368 |
+| 20 | 12,924 | kyto, 1 thread | 0.96 | 0.59 | 122 |
+| 20 | 12,924 | PyDESeq2, 10 CPUs | 30.8 | 59.4 | 400 |
+| 20 | 12,924 | kyto, 10 threads | 0.73 | 0.81 | 122 |
+| 100 | 13,025 | PyDESeq2, 1 CPU | 42.3 | 23.7 | 475 |
+| 100 | 13,025 | kyto, 1 thread | 2.20 | 1.66 | 244 |
+| 100 | 13,025 | PyDESeq2, 10 CPUs | 26.3 | 61.4 | 517 |
+| 100 | 13,025 | kyto, 10 threads | 0.83 | 1.81 | 252 |
+
+- kyto takes 3% to 7% of PyDESeq2's CPU time and about half its peak memory. Most of
+  PyDESeq2's time is per-gene Python and scipy calls (one `minimize` per gene and step);
+  kyto's fit is plain `f64` loops per gene, in parallel over genes.
+- PyDESeq2 on 10 CPUs uses more CPU than on one (joblib workers); kyto's results are
+  the same bits at any thread count (R11).
+- kyto's peak includes Python, Polars and the extension (about 100 MB before the run);
+  the fit holds the samples x kept genes counts in `f64`.

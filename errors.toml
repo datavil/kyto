@@ -465,6 +465,33 @@ fields = [
 ]
 
 [[errors]]
+code = "KY-E129"
+variant = "PseudobulkSamples"
+class = "PlanError"
+summary = "The samples of a pseudobulk test cannot be fitted (found when the plan runs)."
+message = "differential_expression(condition='{condition}') cannot fit its samples: {problem}"
+hint = "to fit, {fix}"
+fields = [
+    { name = "condition", type = "str", doc = "The cell column holding each sample's condition.", example = "condition" },
+    { name = "problem", type = "str", doc = "What in the samples or counts prevents the fit.", example = "2 samples for 2 coefficients leave no replicate to estimate a dispersion" },
+    { name = "fix", type = "str", doc = "How to change the samples or arguments.", example = "aggregate more samples per condition, or drop a covariate" },
+]
+
+[[errors]]
+code = "KY-E130"
+variant = "AggregateGroupNames"
+class = "DuplicateIdError"
+summary = "Two groups of a multi-column aggregate step have one name (their values joined with `_`)."
+message = "aggregate(by=[{by}]) names two groups '{name}': the values ({first}) and ({second}) both join to it with '_'"
+hint = "the groups become cells, and cell IDs are unique: recode one of the columns before aggregate so no two combinations join to one name (with_cells(...) to replace '_' in its values, for example), or group by fewer columns"
+fields = [
+    { name = "by", type = "str", doc = "The cell columns grouped by, quoted and joined with `, `.", example = "'sample', 'cell_type'" },
+    { name = "name", type = "str", doc = "The name both groups would take.", example = "s_1_T" },
+    { name = "first", type = "str", doc = "The first group's values, in `by` order.", example = "'s_1', 'T'" },
+    { name = "second", type = "str", doc = "The second group's values, in `by` order.", example = "'s', '1_T'" },
+]
+
+[[errors]]
 code = "KY-E201"
 variant = "AmbiguousName"
 class = "ResolutionError"

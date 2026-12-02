@@ -229,9 +229,10 @@ enum Step {
         seed: u64,
         into: String,
     },
-    /// `aggregate` (task 6.19): the root of the plan above it.
+    /// `aggregate` (task 6.19): the root of the plan above it. `by` is one column's
+    /// name, or a list of several (task 6.20).
     Aggregate {
-        by: String,
+        by: AggregateBy,
         layer: String,
         how: AggregateHow,
     },
@@ -244,6 +245,15 @@ enum Step {
 }
 
 /// A named column of `with_cells` / `with_genes`.
+/// `aggregate`'s `by` in the JSON: a name (one column, as task 6.19 wrote it) or a
+/// list of names.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum AggregateBy {
+    One(String),
+    Several(Vec<String>),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ColumnJson {
@@ -256,7 +266,10 @@ impl Step {
     fn of(node: &Plan) -> Self {
         match node {
             Plan::Scan(scan) if let Some(origin) = scan.params().aggregated() => Self::Aggregate {
-                by: origin.by().to_owned(),
+                by: match origin.by() {
+                    [one] => AggregateBy::One(one.clone()),
+                    several => AggregateBy::Several(several.to_vec()),
+                },
                 layer: origin.layer().to_owned(),
                 how: origin.how(),
             },
@@ -772,7 +785,13 @@ impl Step {
                 seed,
                 into,
             }),
-            Self::Aggregate { by, layer, how } => input.aggregate(&by, Some(&layer), how),
+            Self::Aggregate { by, layer, how } => {
+                let by: Vec<&str> = match &by {
+                    AggregateBy::One(one) => vec![one.as_str()],
+                    AggregateBy::Several(several) => several.iter().map(String::as_str).collect(),
+                };
+                input.aggregate_by(&by, Some(&layer), how)
+            }
             Self::SinkZarr { path } => input.sink(Sink::Zarr { path }),
             Self::SinkH5ad { path } => input.sink(Sink::H5ad { path }),
         };

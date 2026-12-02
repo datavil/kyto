@@ -5,12 +5,15 @@
 //! makes its distinct values the groups, in scanpy's order (`sc.get.aggregate`, through
 //! a pandas categorical): an `Enum` column in its category order, an integer one by
 //! value, a string one by its bytes; a null value is in no group, and a value no cell
-//! has is no group. It streams the layer's cell blocks once and sums each group's rows:
+//! has is no group. Several columns `by` (task 6.20) group by the combinations some
+//! cell has, ordered by the first column, then the next, each named by its values
+//! joined with `_` (scanpy's `_combine_categories`; two combinations with one name are
+//! refused, `KY-E130`). It streams the layer's cell blocks once and sums each group's rows:
 //! within a block its cells in table order into a dense `f64` scratch row, then the
 //! block's partial row added to the group's running sparse row (genes increasing), so
 //! the sums depend on the store's cell blocks only, never on the thread count (R11), and
 //! integer counts sum exactly (below 2^53). It writes the target store: one row per
-//! group (its `cell_id` the group name, the column `by` at the group's first cell, so
+//! group (its `cell_id` the group name, each column `by` at the group's first cell, so
 //! an `Enum` keeps its categories, and `n_cells`), the layer of sums (`sum`: the
 //! layer's dtype, `float32` rounded once from the `f64` sum, `uint32` refused past its
 //! range; `mean`: `float32` of the `f64` sum over the cells), stored zeros dropped (R9),
@@ -63,80 +66,150 @@ enum Order {
     Text,
 }
 
+/// One column of `by`: each cell's level (`None` for null) and the levels some cell
+/// has, in scanpy's order.
+fn column_levels(
+    cells: &DataFrame,
+    by: &str,
+    store: &str,
+) -> Result<(Vec<Option<u32>>, Vec<String>), KytoError> {
+    let corrupt = |problem: String| KytoError::CorruptTable {
+        path: format!("{store}/cells.parquet"),
+        problem,
+    };
+    let series = cells
+        .column(by)
+        .map_err(|error| corrupt(error.to_string()))?
+        .as_materialized_series()
+        .clone();
+    let order = match series.dtype() {
+        DataType::Enum(categories, _) => Order::Categories(
+            categories
+                .categories()
+                .values_iter()
+                .enumerate()
+                .map(|(position, label)| (label.to_owned(), position))
+                .collect(),
+        ),
+        dtype if dtype.is_integer() => Order::Integer,
+        _ => Order::Text,
+    };
+    let text = series
+        .cast(&DataType::String)
+        .map_err(|error| corrupt(error.to_string()))?;
+    let text = text.str().map_err(|error| corrupt(error.to_string()))?;
+    let mut levels: Vec<&str> = Vec::new();
+    let mut seen: HashMap<&str, ()> = HashMap::new();
+    for label in text.iter().flatten() {
+        if seen.insert(label, ()).is_none() {
+            levels.push(label);
+        }
+    }
+    match &order {
+        Order::Categories(positions) => {
+            levels.sort_by_key(|label| positions.get(*label).copied().unwrap_or(usize::MAX));
+        }
+        Order::Integer => levels.sort_by_key(|label| label.parse::<i128>().unwrap_or(i128::MAX)),
+        Order::Text => levels.sort_unstable(),
+    }
+    let code: HashMap<&str, u32> = levels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (*label, u32::try_from(index).unwrap_or(u32::MAX)))
+        .collect();
+    Ok((
+        text.iter()
+            .map(|label| label.and_then(|label| code.get(label).copied()))
+            .collect(),
+        levels.iter().map(|label| (*label).to_owned()).collect(),
+    ))
+}
+
 impl Groups {
-    /// The groups of column `by` of `cells` (the source store's cell table).
-    fn of(cells: &DataFrame, by: &str, store: &str) -> Result<Self, KytoError> {
-        let corrupt = |problem: String| KytoError::CorruptTable {
-            path: format!("{store}/cells.parquet"),
-            problem,
-        };
-        let series = cells
-            .column(by)
-            .map_err(|error| corrupt(error.to_string()))?
-            .as_materialized_series()
-            .clone();
-        let order = match series.dtype() {
-            DataType::Enum(categories, _) => Order::Categories(
-                categories
-                    .categories()
-                    .values_iter()
-                    .enumerate()
-                    .map(|(position, label)| (label.to_owned(), position))
-                    .collect(),
-            ),
-            dtype if dtype.is_integer() => Order::Integer,
-            _ => Order::Text,
-        };
-        let text = series
-            .cast(&DataType::String)
-            .map_err(|error| corrupt(error.to_string()))?;
-        let text = text.str().map_err(|error| corrupt(error.to_string()))?;
-        // label -> (first cell, size), in the order first seen.
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        let mut found: Vec<(&str, u64, u64)> = Vec::new();
-        for (cell, label) in text.iter().enumerate() {
-            let Some(label) = label else { continue };
-            match seen.get(label) {
-                Some(&index) => found[index].2 += 1,
-                None => {
-                    seen.insert(label, found.len());
-                    found.push((label, cell as u64, 1));
-                }
-            }
+    /// The groups of the columns `by` of `cells` (the source store's cell table): the
+    /// combinations of their levels some cell has (a null in any column is no group),
+    /// ordered by the first column, then the next (scanpy's `_combine_categories`),
+    /// each named by its levels joined with `_`.
+    fn of(cells: &DataFrame, by: &[String], store: &str) -> Result<Self, KytoError> {
+        let columns = by
+            .iter()
+            .map(|column| column_levels(cells, column, store))
+            .collect::<Result<Vec<_>, _>>()?;
+        let n_cells = cells.height();
+        let keys: Vec<Option<Vec<u32>>> = (0..n_cells)
+            .map(|cell| columns.iter().map(|(codes, _)| codes[cell]).collect())
+            .collect();
+        // key -> (first cell, size), then sorted by key.
+        let mut found: HashMap<&[u32], (u64, u64)> = HashMap::new();
+        for (cell, key) in keys.iter().enumerate() {
+            let Some(key) = key else { continue };
+            found
+                .entry(key.as_slice())
+                .and_modify(|(_, size)| *size += 1)
+                .or_insert((cell as u64, 1));
         }
-        match &order {
-            Order::Categories(positions) => {
-                found.sort_by_key(|(label, ..)| {
-                    positions.get(*label).copied().unwrap_or(usize::MAX)
-                });
-            }
-            Order::Integer => {
-                found.sort_by_key(|(label, ..)| label.parse::<i128>().unwrap_or(i128::MAX));
-            }
-            Order::Text => found.sort_by(|left, right| left.0.cmp(right.0)),
-        }
-        if found.iter().any(|(label, ..)| label.is_empty()) {
+        let mut found: Vec<(&[u32], u64, u64)> = found
+            .into_iter()
+            .map(|(key, (first, size))| (key, first, size))
+            .collect();
+        found.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let names: Vec<String> = found
+            .iter()
+            .map(|(key, ..)| {
+                key.iter()
+                    .zip(&columns)
+                    .map(|(code, (_, levels))| levels[*code as usize].as_str())
+                    .collect::<Vec<_>>()
+                    .join("_")
+            })
+            .collect();
+        let by_name = by.join(", ");
+        if names.iter().any(String::is_empty) {
             return Err(KytoError::AggregateGroups {
-                by: by.to_owned(),
+                by: by_name,
                 problem: "a group is named '' and a cell ID is never empty (format.md section \
                           5.2)"
                     .to_owned(),
             });
         }
-        let code: HashMap<&str, u32> = found
+        let mut unique: HashMap<&str, usize> = HashMap::new();
+        for (group, name) in names.iter().enumerate() {
+            if let Some(earlier) = unique.insert(name.as_str(), group) {
+                let values = |group: usize| {
+                    found[group]
+                        .0
+                        .iter()
+                        .zip(&columns)
+                        .map(|(code, (_, levels))| format!("'{}'", levels[*code as usize]))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(KytoError::AggregateGroupNames {
+                    by: by
+                        .iter()
+                        .map(|column| format!("'{column}'"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    name: name.clone(),
+                    first: values(earlier),
+                    second: values(group),
+                });
+            }
+        }
+        let index: HashMap<&[u32], u32> = found
             .iter()
             .enumerate()
-            .map(|(index, (label, ..))| (*label, u32::try_from(index).unwrap_or(u32::MAX)))
+            .map(|(group, (key, ..))| (*key, u32::try_from(group).unwrap_or(u32::MAX)))
             .collect();
         Ok(Self {
-            of_cell: text
+            of_cell: keys
                 .iter()
-                .map(|label| label.and_then(|label| code.get(label).copied()))
+                .map(|key| {
+                    key.as_ref()
+                        .and_then(|key| index.get(key.as_slice()).copied())
+                })
                 .collect(),
-            names: found
-                .iter()
-                .map(|(label, ..)| (*label).to_owned())
-                .collect(),
+            names,
             first_cell: found.iter().map(|(_, first, _)| *first).collect(),
             sizes: found.iter().map(|(.., size)| *size).collect(),
         })
@@ -225,15 +298,16 @@ pub fn aggregate_store(
             writer.mark_ordered(TableAxis::Genes, &column.name);
         }
     }
-    if let Some(ColumnDtype::Enum { ordered: true, .. }) = schema
-        .cells
-        .columns
-        .iter()
-        .find(|column| column.name == aggregate.by())
-        .map(|column| &column.dtype)
-        && aggregate.by() != CELL_ID
-    {
-        writer.mark_ordered(TableAxis::Cells, aggregate.by());
+    for by in aggregate.by().iter().filter(|by| *by != CELL_ID) {
+        if let Some(ColumnDtype::Enum { ordered: true, .. }) = schema
+            .cells
+            .columns
+            .iter()
+            .find(|column| column.name == *by)
+            .map(|column| &column.dtype)
+        {
+            writer.mark_ordered(TableAxis::Cells, by);
+        }
     }
     let rows_per_push = usize::try_from(schema.tiling.cell_block_size).unwrap_or(usize::MAX);
     let mut rows = sums.rows;
@@ -403,7 +477,7 @@ fn rows_block(
                 ValueDtype::U32 => {
                     if value > f64::from(u32::MAX) {
                         return Err(KytoError::AggregateGroups {
-                            by: aggregate.by().to_owned(),
+                            by: aggregate.by_name(),
                             problem: format!(
                                 "group '{}' sums to {value} in uint32 layer '{}', above \
                                  uint32's 4294967295; aggregate a float32 copy of the \
@@ -441,16 +515,16 @@ fn cell_table(
     };
     let mut columns: Vec<Column> =
         vec![Series::new(CELL_ID.into(), groups.names.clone()).into_column()];
-    if aggregate.by() != CELL_ID {
-        let positions = groups
-            .first_cell
-            .iter()
-            .map(|cell| IdxSize::try_from(*cell))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| corrupt("a cell position is beyond Polars' index".to_owned()))?;
-        let positions = IdxCa::from_vec("cells".into(), positions);
+    let positions = groups
+        .first_cell
+        .iter()
+        .map(|cell| IdxSize::try_from(*cell))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| corrupt("a cell position is beyond Polars' index".to_owned()))?;
+    let positions = IdxCa::from_vec("cells".into(), positions);
+    for by_column in aggregate.by().iter().filter(|by| *by != CELL_ID) {
         let by = cells
-            .column(aggregate.by())
+            .column(by_column)
             .map_err(|error| corrupt(error.to_string()))?
             .as_materialized_series()
             .take(&positions)
@@ -489,14 +563,14 @@ fn group_rows(
         let first = usize::try_from(groups.first_cell[*group as usize]).unwrap_or(usize::MAX);
         if differs(cell, first) {
             return Err(KytoError::AggregateGroups {
-                by: aggregate.by().to_owned(),
+                by: aggregate.by_name(),
                 problem: format!(
                     "the cells of group '{}' have different rows of embedding '{}', so \
                      it has no one row per group (it is carried over as the centroids \
                      metacells(into='{}') writes)",
                     groups.names[*group as usize],
                     embedding.name,
-                    aggregate.by()
+                    aggregate.by_name()
                 ),
             });
         }

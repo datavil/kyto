@@ -298,7 +298,7 @@
       "additionalProperties": false,
       "properties": {
         "method": true,
-        "by": {"type": "string", "description": "A String, Enum or integer cell column, not n_cells (KY-E215)."},
+        "by": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}], "description": "A String, Enum or integer cell column, not n_cells (KY-E215), or a list of distinct ones grouped by their combinations (task 6.20)."},
         "layer": {"type": "string"},
         "how": {"enum": ["sum", "mean"]}
       }

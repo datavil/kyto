@@ -11,7 +11,7 @@ use kyto_error::KytoError;
 use kyto_plan::{HvgFlavor, Metric, NeighborSearch, UmapInit};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
 
 use crate::errors::to_py_err;
 use crate::terminal::invalid;
@@ -106,6 +106,16 @@ pub fn differential_test(value: &str) -> Result<DifferentialTest, KytoError> {
     )
 }
 
+/// `method` of `differential_expression`: only `"deseq2"` for now.
+pub fn differential_expression_method(value: &str) -> Result<(), KytoError> {
+    choose(
+        "differential_expression",
+        "method",
+        value,
+        &[("deseq2", ())],
+    )
+}
+
 /// `correction` of `rank_genes_groups`.
 pub fn correction(value: &str) -> Result<PValueCorrection, KytoError> {
     choose(
@@ -117,6 +127,60 @@ pub fn correction(value: &str) -> Result<PValueCorrection, KytoError> {
             ("bonferroni", PValueCorrection::Bonferroni),
         ],
     )
+}
+
+/// A list-of-str argument whose default is the empty tuple: holds the Python object
+/// as given (checked later by [`strings`], for a coded refusal), or none for the
+/// default; the stub shows the default as `()`.
+pub struct StringsArgument(Option<Py<PyAny>>);
+
+impl StringsArgument {
+    /// The default: no item.
+    pub const EMPTY: Self = Self(None);
+
+    /// The items, or `KY-E215` (as [`strings`]) for anything but a list of str.
+    pub fn strings(
+        &self,
+        py: Python<'_>,
+        function: &str,
+        parameter: &str,
+    ) -> PyResult<Vec<String>> {
+        match &self.0 {
+            Some(value) => strings(py, function, parameter, value.bind(py)),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StringsArgument {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Self(Some(value.to_owned().unbind())))
+    }
+}
+
+impl pyo3_stub_gen::PyStubType for StringsArgument {
+    fn type_output() -> pyo3_stub_gen::TypeInfo {
+        let mut info = <Vec<String> as pyo3_stub_gen::PyStubType>::type_input();
+        info.name = "collections.abc.Sequence[builtins.str]".to_owned();
+        info.import.insert("collections.abc".into());
+        info
+    }
+}
+
+/// The stub's default: the empty tuple.
+impl<'py> IntoPyObject<'py> for StringsArgument {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self.0 {
+            Some(value) => Ok(value.into_bound(py)),
+            None => Ok(PyTuple::empty(py).into_any()),
+        }
+    }
 }
 
 /// `KY-E215` for `value`, given as argument `parameter` of `function`.

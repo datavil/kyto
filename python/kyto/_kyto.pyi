@@ -1176,29 +1176,34 @@ class Atlas:
         """
     def aggregate(
         self,
-        by: builtins.str,
+        by: builtins.str | collections.abc.Sequence[builtins.str],
         *,
         layer: builtins.str | None = None,
         how: typing.Literal["sum", "mean"] = "sum",
     ) -> Atlas:
         r"""
-        Aggregate the cells by a cell column: a new atlas whose cells are its groups.
+        Aggregate the cells by one or more cell columns: a new atlas whose cells are
+        the groups.
 
         Each distinct value of ``by`` (a metacell label, a cluster, a sample) becomes
         one cell, holding its cells of ``layer`` combined by ``how``: pseudobulk counts
-        with ``how="sum"``, as scanpy's ``sc.get.aggregate(adata, by, func="sum")``. The
-        new atlas's cell table has ``cell_id`` (the group name), ``by`` and ``n_cells``
-        (the cells in the group); its one layer, named ``layer``, holds the sums
-        (sparse); its gene table is this plan's. When the plan has the cell embedding
-        ``by + "_centroids"`` (what ``metacells(into=by)`` writes) it is carried over,
-        one row per group, and ``neighbors`` searches it by default. Every later step
-        (``neighbors``, ``leiden``, ``rank_genes_groups``, the sinks) runs on the
-        groups as on any atlas.
+        with ``how="sum"``, as scanpy's ``sc.get.aggregate(adata, by, func="sum")``. With
+        a list of columns (``["sample", "condition", "cell_type"]``), each combination
+        of their values some cell has is a group, named by the values joined with
+        ``"_"`` (``"s1_ctrl_B"``), as scanpy names them. The new atlas's cell table has
+        ``cell_id`` (the group name), each column of ``by`` and ``n_cells`` (the cells
+        in the group: drop small groups with ``filter(cell_column("n_cells") >= 10)``);
+        its one layer, named ``layer``, holds the sums (sparse); its gene table is this
+        plan's. When ``by`` is one column and the plan has the cell embedding ``by +
+        "_centroids"`` (what ``metacells(into=by)`` writes) it is carried over, one row
+        per group, and ``neighbors`` searches it by default. Every later step
+        (``neighbors``, ``leiden``, ``rank_genes_groups``, ``deseq2``, the sinks) runs
+        on the groups as on any atlas.
 
         Groups come in scanpy's order: a categorical column's category order (cluster
         labels ``"0"``, ``"1"``, ..., ``"10"``), a string column sorted, an integer one
-        by value. Cells whose ``by`` is null are in no group; a value no cell has is no
-        group. The cell count is known only when the plan runs: ``explain()`` shows its
+        by value; several columns by the first, then the next. Cells with a null in
+        ``by`` are in no group; a value or combination no cell has is no group. The cell count is known only when the plan runs: ``explain()`` shows its
         upper bound (the cells, or ``n_metacells`` for a ``metacells`` label), and
         ``estimate()`` prices the run at it. A run first runs this plan into a temporary
         store holding only what the aggregation reads, sums it there one cell block at
@@ -1208,9 +1213,9 @@ class Atlas:
 
         Parameters
         ----------
-        by : str
-            The cell column grouped by: a ``String``, ``Enum`` or integer column, other
-            than ``"n_cells"``.
+        by : str or list of str
+            The cell column grouped by, or several whose combinations are the groups:
+            ``String``, ``Enum`` or integer columns, other than ``"n_cells"``.
         layer : str or None, default=None
             The layer combined; ``None`` for the layer the latest step wrote, else the
             default layer.
@@ -1234,12 +1239,16 @@ class Atlas:
         StaleColumnError
             ``KY-E301``: ``by`` is a stored derived column made stale by an earlier step.
         PlanError
-            ``KY-E215``: ``by`` is a float or boolean column, or ``"n_cells"``; ``how``
-            is not ``"sum"`` or ``"mean"``.
+            ``KY-E215``: a column of ``by`` is a float or boolean column, or
+            ``"n_cells"``; ``by`` is empty or repeats a column; ``how`` is not ``"sum"``
+            or ``"mean"``.
         StoreInputError
             ``KY-E128`` when the plan runs: a group named ``""`` (a cell ID is never
-            empty), a ``uint32`` sum beyond its range, or centroids that differ within
-            a group.
+            empty), a ``uint32`` sum beyond its range, or centroids that differ within a
+            group.
+        DuplicateIdError
+            ``KY-E130`` when the plan runs: two combinations of several ``by`` columns
+            whose values join to one name with ``_``.
 
         Examples
         --------
@@ -1414,6 +1423,113 @@ class Atlas:
         >>> frame = scan(store).rank_genes_groups("cell_id", layer="counts")
         >>> frame.collect_schema().names()
         ['group', 'gene_id', 'statistic', 'log_fold_change', 'p_value', 'adjusted_p_value']
+        """
+    def differential_expression(
+        self,
+        condition: builtins.str,
+        /,
+        *,
+        method: typing.Literal["deseq2"] = "deseq2",
+        test: builtins.str,
+        reference: builtins.str,
+        covariates: collections.abc.Sequence[builtins.str] = (),
+        layer: builtins.str | None = None,
+        filter_by_expression: builtins.bool = True,
+        min_count: builtins.float = 10.0,
+        min_total_count: builtins.float = 15.0,
+        large_n: builtins.float = 10.0,
+        min_proportion: builtins.float = 0.7,
+        alpha: builtins.float = 0.05,
+        threads: builtins.int | None = None,
+    ) -> polars.LazyFrame:
+        r"""
+        Test a condition across pseudobulk samples: DESeq2's negative-binomial Wald
+        test, as PyDESeq2.
+
+        Run on an atlas whose cells are pseudobulk samples: counts summed per sample
+        and cell type by ``aggregate(["sample", "condition", "cell_type"],
+        layer="counts")``, then one cell type and the groups with enough cells kept
+        (``filter((cell_column("cell_type") == "B") & (cell_column("n_cells") >= 10))``).
+        Each sample's ``condition`` and ``covariates`` are its labels (an aggregate's
+        ``by`` columns). With ``filter_by_expression``, the genes edgeR's ``filterByExpr``
+        drops (grouped by ``condition``) are left out first. The kept genes are fitted
+        as PyDESeq2 0.7's ``DeseqDataSet(design="~covariates + condition").deseq2()``
+        (median-of-ratios size factors, a parametric dispersion trend, MAP
+        dispersions, Cook's outliers refitted in conditions with 7 or more samples) and
+        tested as ``DeseqStats(contrast=[condition, test, reference]).summary()`` (the
+        p-values of Cook's outliers dropped, independent filtering at ``alpha``, then
+        Benjamini-Hochberg). Every covariate is categorical. Log fold changes are not
+        shrunk. The arguments and the plan's layer and columns are checked now; the
+        plan runs only when the returned frame is collected (R1), with the GIL
+        released. The fit holds the samples x kept genes counts in ``float64``.
+
+        Parameters
+        ----------
+        condition : str
+            The cell column holding each sample's condition.
+        method : {"deseq2"}, default="deseq2"
+            The test: DESeq2's negative-binomial Wald test, as PyDESeq2 (the only
+            method for now).
+        test : str
+            The condition tested (the fold change's numerator).
+        reference : str
+            The condition it is compared with; every other condition still informs the
+            dispersions.
+        covariates : sequence of str, default=()
+            Cell columns of further categorical factors in the design (a batch, a donor
+            in a paired design); each one's first level is its baseline.
+        layer : str or None, default=None
+            The layer of counts (whole numbers): ``None`` for the layer the latest step
+            wrote, else the default layer (an aggregate's summed layer).
+        filter_by_expression : bool, default=True
+            Keep only the genes edgeR's ``filterByExpr`` keeps, with ``condition`` as
+            its group and the four settings below.
+        min_count : float, default=10
+            The count a gene needs in a sample of median library size.
+        min_total_count : float, default=15
+            The total count a gene needs over the samples.
+        large_n : float, default=10
+            The group size beyond which only ``min_proportion`` of further samples count.
+        min_proportion : float, default=0.7
+            The share of samples beyond ``large_n`` a gene must be expressed in.
+        alpha : float, default=0.05
+            The significance level independent filtering optimises.
+        threads : int or None, default=None
+            Threads that read the plan and fit the genes; ``None`` for one per CPU core.
+            The result does not depend on it (R11).
+
+        Returns
+        -------
+        polars.LazyFrame
+            One row per gene tested, in gene order: ``gene_id`` (``String``),
+            ``base_mean``, ``log2_fold_change``, ``log2_fold_change_se``,
+            ``statistic``, ``p_value``, ``adjusted_p_value`` (``Float64``; null where
+            PyDESeq2 gives ``NaN``: a gene with no count, a Cook's outlier's p-value, a
+            gene independent filtering drops). Collecting it runs the plan and returns
+            a new frame the caller owns (R2), handed to Polars without a copy.
+
+        Raises
+        ------
+        PlanError
+            ``KY-E215``: an unknown ``method``, ``test`` equals ``reference``, a covariate is repeated or is
+            ``condition``, ``alpha`` is outside (0, 1), a negative ``filter_by_expression``
+            setting or ``min_proportion`` outside [0, 1], ``threads`` below 1.
+            ``KY-E129`` (when collected): a sample with a null label, a count that is
+            negative or not whole, a design without full rank or without a replicate,
+            no gene kept, or every gene with a zero in some sample.
+        ResolutionError
+            ``KY-E211``: ``layer`` is ``None``, no step wrote a layer and the plan has
+            no default layer. ``KY-E214`` (when collected): ``test`` or ``reference`` is
+            no sample's condition.
+        MissingMemberError
+            ``KY-E109``: the layer, ``condition`` or a covariate is not in the plan.
+
+        Examples
+        --------
+        >>> samples = scan(store).aggregate("cell_id", layer="counts")
+        >>> frame = samples.differential_expression("cell_id", test="c2", reference="c1")
+        >>> frame.collect_schema().names()
+        ['gene_id', 'base_mean', 'log2_fold_change', 'log2_fold_change_se', 'statistic', 'p_value', 'adjusted_p_value']
         """
     def on(
         self, *, device: typing.Literal["cpu", "auto", "cuda", "wgpu", "metal"]

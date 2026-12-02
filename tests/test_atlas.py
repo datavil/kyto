@@ -101,6 +101,7 @@ def test_atlas_is_frozen_and_has_no_matrix_accessors(store: Path) -> None:
         "aggregate",
         "scrublet",
         "rank_genes_groups",
+        "differential_expression",
         "on",
         "collect",
         "sink_zarr",

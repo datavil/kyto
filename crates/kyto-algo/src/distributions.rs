@@ -4,8 +4,10 @@
 //! normal distribution's `2 * norm.sf(|z|)` for Wilcoxon, Student's t `2 * t.sf(|t|,
 //! df)` for Welch's t-test) and statsmodels' Benjamini-Hochberg correction, in `f64`
 //! with full relative precision in the far tails (p-values of `1e-300` keep their
-//! digits).
-//! Does not: rank or test anything (`rank_genes.rs`).
+//! digits). For the negative-binomial fit of task 6.20: the digamma and trigamma
+//! functions (scipy's `polygamma(0, x)` and `polygamma(1, x)`), the F distribution's
+//! quantile (scipy's `f.ppf`) and the normal quartile `norm.ppf(0.75)`.
+//! Does not: rank or test anything (`rank_genes.rs`, `deseq2*.rs`).
 
 /// `sqrt(1/2)`, cephes' `SQRTH`.
 const SQRT_HALF: f64 = std::f64::consts::FRAC_1_SQRT_2;
@@ -57,7 +59,7 @@ pub(crate) fn student_two_sided(t: f64, df: f64) -> f64 {
 /// The regularized incomplete beta function `I_x(a, b)` for `a, b > 0`, given `x` and
 /// `1 - x` separately (so a tail close to 1 keeps its digits). Lentz's continued
 /// fraction (Numerical Recipes' `betacf`), on the side where it converges fast.
-fn regularized_incomplete_beta(a: f64, b: f64, x: f64, one_minus_x: f64) -> f64 {
+pub(crate) fn regularized_incomplete_beta(a: f64, b: f64, x: f64, one_minus_x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -115,6 +117,102 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     fraction
 }
 
+/// The standard normal's upper quartile, scipy's `norm.ppf(0.75)`.
+pub(crate) const NORMAL_UPPER_QUARTILE: f64 = 0.674_489_750_196_081_7;
+
+/// The digamma function `psi(x)` for `x > 0` (scipy's `polygamma(0, x)`): the
+/// recurrence `psi(x) = psi(x + 1) - 1 / x` up to `x >= 10`, then the asymptotic
+/// series. `NaN` for `x <= 0` or `NaN`.
+pub(crate) fn digamma(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    let mut x = x;
+    let mut shift = 0.0;
+    while x < 10.0 {
+        shift -= 1.0 / x;
+        x += 1.0;
+    }
+    let inverse_squared = 1.0 / (x * x);
+    // Bernoulli terms B_2k / (2k x^2k), k = 1..7.
+    let series = inverse_squared
+        * (1.0 / 12.0
+            - inverse_squared
+                * (1.0 / 120.0
+                    - inverse_squared
+                        * (1.0 / 252.0
+                            - inverse_squared
+                                * (1.0 / 240.0
+                                    - inverse_squared
+                                        * (1.0 / 132.0
+                                            - inverse_squared
+                                                * (691.0 / 32_760.0 - inverse_squared / 12.0))))));
+    shift + x.ln() - 0.5 / x - series
+}
+
+/// The trigamma function `psi'(x)` for `x > 0` (scipy's `polygamma(1, x)`): the
+/// recurrence `psi'(x) = psi'(x + 1) + 1 / x^2` up to `x >= 10`, then the asymptotic
+/// series. `NaN` for `x <= 0` or `NaN`.
+pub(crate) fn trigamma(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    let mut x = x;
+    let mut shift = 0.0;
+    while x < 10.0 {
+        shift += 1.0 / (x * x);
+        x += 1.0;
+    }
+    let inverse = 1.0 / x;
+    let inverse_squared = inverse * inverse;
+    // 1/x + 1/(2x^2) + sum B_2k / x^(2k+1), k = 1..7.
+    let series = inverse_squared
+        * inverse
+        * (1.0 / 6.0
+            - inverse_squared
+                * (1.0 / 30.0
+                    - inverse_squared
+                        * (1.0 / 42.0
+                            - inverse_squared
+                                * (1.0 / 30.0
+                                    - inverse_squared
+                                        * (5.0 / 66.0
+                                            - inverse_squared
+                                                * (691.0 / 2730.0
+                                                    - inverse_squared * 7.0 / 6.0))))));
+    shift + inverse + 0.5 * inverse_squared + series
+}
+
+/// The quantile of the F distribution with `d1` and `d2` degrees of freedom at
+/// `probability` (scipy's `f.ppf`), by bisection of `I_u(d1 / 2, d2 / 2)` on `u =
+/// d1 x / (d1 x + d2)` to full precision. `NaN` unless `d1, d2 > 0` and `0 < probability
+/// < 1`.
+pub(crate) fn f_quantile(probability: f64, d1: f64, d2: f64) -> f64 {
+    if !(d1 > 0.0 && d2 > 0.0 && probability > 0.0 && probability < 1.0) {
+        return f64::NAN;
+    }
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..200 {
+        let middle = 0.5 * (low + high);
+        if middle <= low || middle >= high {
+            break;
+        }
+        if regularized_incomplete_beta(0.5 * d1, 0.5 * d2, middle, 1.0 - middle) < probability {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let u = 0.5 * (low + high);
+    d2 * u / (d1 * (1.0 - u))
+}
+
 /// Benjamini-Hochberg adjusted p-values, as statsmodels' `multipletests(pvals,
 /// method="fdr_bh")` (scanpy sets `NaN` to 1 first): sorted ascending, `p / (i / n)`,
 /// the running minimum from the largest down, capped at 1, in the input's order.
@@ -160,6 +258,48 @@ mod tests {
 
     fn close(kyto: f64, expected: f64, relative: f64) -> bool {
         (kyto - expected).abs() <= relative * expected.abs()
+    }
+
+    #[test]
+    fn digamma_and_trigamma_match_scipy() {
+        // scipy.special.polygamma(0, x), polygamma(1, x)
+        for (x, expected) in [
+            (1e-3, -1_000.575_571_931_810_3),
+            (0.5, -1.963_510_026_021_423_5),
+            (1.0, -std::f64::consts::EULER_GAMMA),
+            (3.7, 1.167_153_539_361_511_3),
+            (25.0, 3.198_742_512_851_974),
+            (1e8, 18.420_680_738_952_367),
+        ] {
+            assert!(close(digamma(x), expected, 1e-14), "{x}: {}", digamma(x));
+        }
+        for (x, expected) in [
+            (0.5, 4.934_802_200_544_68),
+            (1.0, 1.644_934_066_848_226_6),
+            (1.5, 0.934_802_200_544_679_3),
+            (3.7, 0.310_037_857_670_038_33),
+            (25.0, 0.040_810_663_257_225_58),
+            (500.0, 0.002_002_001_333_332_266),
+        ] {
+            assert!(close(trigamma(x), expected, 1e-14), "{x}: {}", trigamma(x));
+        }
+        assert!(digamma(0.0).is_nan() && trigamma(-1.0).is_nan());
+    }
+
+    #[test]
+    fn f_quantiles_match_scipy() {
+        // scipy.stats.f.ppf(0.99, d1, d2)
+        for (d1, d2, expected) in [
+            (2.0, 4.0, 17.999_999_999_999_993),
+            (2.0, 10.0, 7.559_432_157_547_899),
+            (3.0, 17.0, 5.184_999_917_295_22),
+            (4.0, 96.0, 3.521_029_987_436_922),
+            (2.0, 1.0, 4_999.499_999_999_992),
+        ] {
+            let kyto = f_quantile(0.99, d1, d2);
+            assert!(close(kyto, expected, 1e-10), "{d1} {d2}: {kyto}");
+        }
+        assert!(f_quantile(0.99, 2.0, 0.0).is_nan());
     }
 
     #[test]

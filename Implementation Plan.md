@@ -86,16 +86,12 @@ Done (5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9, 5.10, 5.11, 5.12, 5.13, 5.14,
 
 Goal: the standard scanpy workflow, streamed, with each step checked against scanpy on the 1.5 fixtures.
 
-Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17, 6.18, 6.19, 6.21, 6.22): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
+Done (6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14, 6.16, 6.17, 6.18, 6.19, 6.20, 6.21, 6.22): see [Implementation Plan - Done.md](Implementation%20Plan%20-%20Done.md#6-algorithms-kyto-algo).
 
 ### Best-practice features (from [feature-gaps.md](feature-gaps.md), added Dec 1, 2026)
 
 The gaps rated 7 or more against the single-cell best practices book (feature-gaps.md, section 1), added at the user's request. Each streams where the method allows, is checked against its reference package, and records time and peak memory in `performance.md`. Origins: R packages are matched through their Python ports or fixtures exported from R.
 
-- [ ] **6.20 Pseudobulk differential expression.** `aggregate` over several `by` columns (sample × cell type) with a cell count per group and edgeR-style `filter_by_expr`, then a negative-binomial GLM with Wald tests (the DESeq2 method). Origin: DESeq2 and edgeR (R), PyDESeq2 (Python). Significance 9/10: the book's recommended way to test conditions across samples. The sums stream; the fit runs on the small samples × genes matrix.
-  - Depends: 6.19
-  - Done when: log2 fold changes, p-values and adjusted p-values match PyDESeq2 within stated tolerances on a fixture with replicates; groups below the count threshold are dropped as edgeR's `filterByExpr` does; deviations.md records any difference.
-  - Parity: the test is written with the task, against the reference package named above; its [tolerances](tests/parity/tolerances.toml) entry is added then.
 - [ ] **6.23 Analytic Pearson residuals.** `normalize_pearson_residuals(theta, clip)` as a lazy per-block map from gene and cell totals (two statistics passes), and `highly_variable_genes(flavor="pearson_residuals")`. Origin: scanpy `experimental.pp` (Python), sctransform's analytic form (R). Significance 7/10: the book's recommended normalization for UMI counts.
   - Depends: 6.2, 6.3
   - Done when: residuals and selected genes match `sc.experimental.pp` within stated tolerances on pbmc3k; the map streams with peak memory bounded by one block plus the per-gene and per-cell totals.

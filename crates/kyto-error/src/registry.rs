@@ -279,6 +279,28 @@ pub enum KytoError {
         /// Which group, and why it cannot be a cell.
         problem: String,
     },
+    /// KY-E129: The samples of a pseudobulk test cannot be fitted (found when the plan runs).
+    #[error("KY-E129: differential_expression(condition='{condition}') cannot fit its samples: {problem}")]
+    PseudobulkSamples {
+        /// The cell column holding each sample's condition.
+        condition: String,
+        /// What in the samples or counts prevents the fit.
+        problem: String,
+        /// How to change the samples or arguments.
+        fix: String,
+    },
+    /// KY-E130: Two groups of a multi-column aggregate step have one name (their values joined with `_`).
+    #[error("KY-E130: aggregate(by=[{by}]) names two groups '{name}': the values ({first}) and ({second}) both join to it with '_'")]
+    AggregateGroupNames {
+        /// The cell columns grouped by, quoted and joined with `, `.
+        by: String,
+        /// The name both groups would take.
+        name: String,
+        /// The first group's values, in `by` order.
+        first: String,
+        /// The second group's values, in `by` order.
+        second: String,
+    },
     /// KY-E201: A feature name matches more than one feature.
     #[error("KY-E201: ambiguous name '{name}': it matches {}", quoted_list(.candidates))]
     AmbiguousName {
@@ -587,7 +609,7 @@ pub enum KytoError {
 
 impl KytoError {
     /// Every registered code, in `errors.toml` order.
-    pub const CODES: [&'static str; 60] = [
+    pub const CODES: [&'static str; 62] = [
         "KY-E101",
         "KY-E102",
         "KY-E103",
@@ -616,6 +638,8 @@ impl KytoError {
         "KY-E126",
         "KY-E127",
         "KY-E128",
+        "KY-E129",
+        "KY-E130",
         "KY-E201",
         "KY-E202",
         "KY-E203",
@@ -681,6 +705,8 @@ impl KytoError {
             Self::CorruptMember { .. } => "KY-E126",
             Self::StoreChanged { .. } => "KY-E127",
             Self::AggregateGroups { .. } => "KY-E128",
+            Self::PseudobulkSamples { .. } => "KY-E129",
+            Self::AggregateGroupNames { .. } => "KY-E130",
             Self::AmbiguousName { .. } => "KY-E201",
             Self::MixedAxes { .. } => "KY-E202",
             Self::RemovedGene { .. } => "KY-E203",
@@ -747,6 +773,8 @@ impl KytoError {
             Self::CorruptMember { .. } => "CorruptStoreError",
             Self::StoreChanged { .. } => "CorruptStoreError",
             Self::AggregateGroups { .. } => "StoreInputError",
+            Self::PseudobulkSamples { .. } => "PlanError",
+            Self::AggregateGroupNames { .. } => "DuplicateIdError",
             Self::AmbiguousName { .. } => "ResolutionError",
             Self::MixedAxes { .. } => "AxisError",
             Self::RemovedGene { .. } => "RemovedFeatureError",
@@ -868,6 +896,12 @@ impl KytoError {
             }
             Self::AggregateGroups { .. } => {
                 "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e128"
+            }
+            Self::PseudobulkSamples { .. } => {
+                "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e129"
+            }
+            Self::AggregateGroupNames { .. } => {
+                "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e130"
             }
             Self::AmbiguousName { .. } => {
                 "https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e201"
@@ -1054,6 +1088,12 @@ impl KytoError {
             }
             Self::AggregateGroups { .. } => {
                 String::from("change those values before aggregate (with_cells(...) to rename or recode them, filter(...) to drop their cells), or group by another column")
+            }
+            Self::PseudobulkSamples { fix, .. } => {
+                format!("to fit, {fix}")
+            }
+            Self::AggregateGroupNames { .. } => {
+                String::from("the groups become cells, and cell IDs are unique: recode one of the columns before aggregate so no two combinations join to one name (with_cells(...) to replace '_' in its values, for example), or group by fewer columns")
             }
             Self::AmbiguousName { candidates, .. } => {
                 format!("pass one full name instead, one of {}; where two share a full name, use cell_column(...), gene_expression(..., layer=...) or cell_embedding(...)", quoted_list(candidates))
@@ -1292,6 +1332,17 @@ impl KytoError {
             Self::AggregateGroups { by, problem } => vec![
                 ("by", FieldValue::Str(by.clone())),
                 ("problem", FieldValue::Str(problem.clone())),
+            ],
+            Self::PseudobulkSamples { condition, problem, fix } => vec![
+                ("condition", FieldValue::Str(condition.clone())),
+                ("problem", FieldValue::Str(problem.clone())),
+                ("fix", FieldValue::Str(fix.clone())),
+            ],
+            Self::AggregateGroupNames { by, name, first, second } => vec![
+                ("by", FieldValue::Str(by.clone())),
+                ("name", FieldValue::Str(name.clone())),
+                ("first", FieldValue::Str(first.clone())),
+                ("second", FieldValue::Str(second.clone())),
             ],
             Self::AmbiguousName { name, candidates } => vec![
                 ("name", FieldValue::Str(name.clone())),
@@ -1587,6 +1638,17 @@ impl KytoError {
             Self::AggregateGroups {
                 by: "metacells".to_owned(),
                 problem: "a group is named '' and a cell ID is never empty (format.md section 5.2)".to_owned(),
+            },
+            Self::PseudobulkSamples {
+                condition: "condition".to_owned(),
+                problem: "2 samples for 2 coefficients leave no replicate to estimate a dispersion".to_owned(),
+                fix: "aggregate more samples per condition, or drop a covariate".to_owned(),
+            },
+            Self::AggregateGroupNames {
+                by: "'sample', 'cell_type'".to_owned(),
+                name: "s_1_T".to_owned(),
+                first: "'s_1', 'T'".to_owned(),
+                second: "'s', '1_T'".to_owned(),
             },
             Self::AmbiguousName {
                 name: "CD3E".to_owned(),

@@ -1,17 +1,19 @@
 //! The `aggregate` step (task 6.19): a new plan whose cells are the groups of a cell
-//! column (a `metacells` label, a cluster, a sample).
+//! column (a `metacells` label, a cluster, a sample), or of the combinations of several
+//! (sample x cell type, task 6.20).
 //!
-//! Does: check the step's arguments ([`Plan::aggregate`]: the column `by`, a `String`,
-//! `Enum` or integer cell column; the layer; `how`, `sum` or `mean`) and build the plan
+//! Does: check the step's arguments ([`Plan::aggregate_by`]: the columns `by`, each a
+//! `String`, `Enum` or integer cell column; the layer; `how`, `sum` or `mean`) and build the plan
 //! of the aggregated atlas without reading anything: a root ([`Scan`] with an
 //! [`Aggregate`] origin, `AGGREGATE` in `explain`) whose schema is the one the
-//! aggregation will write. Its cell table holds `cell_id` (the group name), the column
+//! aggregation will write. Its cell table holds `cell_id` (the group name), the columns
 //! `by` and `n_cells` (the cells summed into the group, [`GROUP_SIZE_COLUMN`]); its one
 //! layer, named as the layer summed, holds the sums (`sum`: the layer's dtype; `mean`:
-//! `float32`); when the plan has the cell embedding `<by>_centroids` (what
-//! `metacells(into=by)` writes), it is carried over, one row per group. The gene axis
-//! and table stay. The cell count is an upper bound: the input's cells, or
-//! `n_metacells` when `by` is the label of a `metacells` step below. Nodes built on it
+//! `float32`); when `by` is one column and the plan has the cell embedding
+//! `<by>_centroids` (what `metacells(into=by)` writes), it is carried over, one row per
+//! group. The gene axis
+//! and table stay. The cell count is an upper bound: the input's cells, or fewer when a
+//! column of `by` is the label of a `metacells` step below (`n_metacells` labels). Nodes built on it
 //! resolve names against that schema (R6) and keep the genes removed below (R9).
 //! [`Plan::rebase`] replays the steps above the aggregate onto the store the
 //! aggregation wrote, so the run never meets the virtual root.
@@ -99,7 +101,7 @@ impl AggregateHow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Aggregate {
     input: Arc<Plan>,
-    by: String,
+    by: Vec<String>,
     layer: String,
     how: AggregateHow,
     centroids: Option<String>,
@@ -111,9 +113,15 @@ impl Aggregate {
         &self.input
     }
 
-    /// The cell column whose values are the groups (resolved in full, R6).
-    pub fn by(&self) -> &str {
+    /// The cell columns whose values (or combinations of values) are the groups,
+    /// resolved in full (R6), at least one.
+    pub fn by(&self) -> &[String] {
         &self.by
+    }
+
+    /// The columns `by` for messages: the one name, or the names joined by `", "`.
+    pub fn by_name(&self) -> String {
+        self.by.join(", ")
     }
 
     /// The layer combined.
@@ -132,14 +140,12 @@ impl Aggregate {
         self.centroids.as_deref()
     }
 
-    /// What the aggregation reads of its input: the layer, the column `by`, the
+    /// What the aggregation reads of its input: the layer, the columns `by`, the
     /// centroids and every gene table column (the aggregated atlas keeps the gene
     /// table).
     pub fn reads(&self) -> Vec<Member> {
-        let mut reads = vec![
-            Member::Layer(self.layer.clone()),
-            Member::CellColumn(self.by.clone()),
-        ];
+        let mut reads = vec![Member::Layer(self.layer.clone())];
+        reads.extend(self.by.iter().cloned().map(Member::CellColumn));
         reads.extend(self.centroids.iter().cloned().map(Member::Embedding));
         reads.extend(
             self.input
@@ -158,13 +164,11 @@ impl Aggregate {
         formatter: &mut fmt::Formatter<'_>,
         schema: &AtlasSchema,
     ) -> fmt::Result {
-        write!(
-            formatter,
-            "by={:?} {:?} how={}",
-            self.by,
-            self.layer,
-            self.how.name()
-        )?;
+        match self.by.as_slice() {
+            [one] => write!(formatter, "by={one:?}")?,
+            several => write!(formatter, "by={several:?}")?,
+        }
+        write!(formatter, " {:?} how={}", self.layer, self.how.name())?;
         if let Some(centroids) = &self.centroids {
             write!(formatter, " keeps {centroids:?}")?;
         }
@@ -194,9 +198,83 @@ impl Plan {
         layer: Option<&str>,
         how: AggregateHow,
     ) -> Result<Arc<Self>, KytoError> {
+        self.aggregate_by(&[by], layer, how)
+    }
+
+    /// [`Plan::aggregate`] over the combinations of several cell columns (task 6.20),
+    /// as scanpy's `sc.get.aggregate(adata, by=[...])`: a group per combination some
+    /// cell has, named by its values joined with `_`, the cell table holding each
+    /// column of `by`. One column is [`Plan::aggregate`]; the centroids are carried
+    /// over only then.
+    ///
+    /// # Errors
+    /// As [`Plan::aggregate`] for each column; `KY-E215` for an empty or repeated `by`.
+    pub fn aggregate_by(
+        self: &Arc<Self>,
+        by: &[&str],
+        layer: Option<&str>,
+        how: AggregateHow,
+    ) -> Result<Arc<Self>, KytoError> {
         const METHOD: &str = "aggregate";
         self.check_open(METHOD)?;
         let layer = self.input_layer(METHOD, layer)?;
+        if by.is_empty() {
+            return Err(Self::invalid_argument(
+                METHOD,
+                "by",
+                "[]",
+                "there is no column to group by",
+                "a cell column, or a list of distinct cell columns",
+            ));
+        }
+        let mut columns: Vec<String> = Vec::with_capacity(by.len());
+        for name in by {
+            let column = self.aggregate_column(name)?;
+            if columns.contains(&column) {
+                return Err(Self::invalid_argument(
+                    METHOD,
+                    "by",
+                    &format!("'{column}'"),
+                    "a column is listed twice",
+                    "a list of distinct cell columns",
+                ));
+            }
+            columns.push(column);
+        }
+        let schema = self.output_schema();
+        let centroids = match columns.as_slice() {
+            [one] => schema
+                .embedding(&centroids_name(one))
+                .filter(|embedding| embedding.axis == Axis::Cells)
+                .cloned(),
+            _ => None,
+        };
+        let atlas = aggregated_schema(self, &columns, &layer, how, centroids.as_ref());
+        let mut output =
+            PlanSchema::of_store(atlas.clone()).with_axis_changed(Axis::Cells, None, atlas.n_cells);
+        if schema.n_genes().is_none() {
+            output = output.with_axis_changed(Axis::Genes, None, atlas.n_genes);
+        }
+        let origin = Aggregate {
+            input: Arc::clone(self),
+            by: columns,
+            layer,
+            how,
+            centroids: centroids.map(|embedding| embedding.name),
+        };
+        let state = NodeState::aggregated(self.state(), output, &origin);
+        let scan = Scan::of_aggregate(
+            self.state().source.to_string(),
+            atlas,
+            kyto_core::GeneIds::clone(&self.state().gene_ids),
+            origin,
+        );
+        Ok(Arc::new(Self::Scan(Node::new(Input::none(), scan, state))))
+    }
+
+    /// One column of `aggregate`'s `by`, resolved in full and checked.
+    fn aggregate_column(self: &Arc<Self>, by: &str) -> Result<String, KytoError> {
+        const METHOD: &str = "aggregate";
         let resolved = self.resolve(&CellExpr::column(by))?;
         let by = match resolved.node().as_ref() {
             ExprNode::Source(Source::Column { name }) => name.clone(),
@@ -231,32 +309,7 @@ impl Plan {
                 ),
             ));
         }
-        let centroids = centroids_name(&by);
-        let centroids = schema
-            .embedding(&centroids)
-            .filter(|embedding| embedding.axis == Axis::Cells)
-            .cloned();
-        let atlas = aggregated_schema(self, &by, &layer, how, centroids.as_ref());
-        let mut output =
-            PlanSchema::of_store(atlas.clone()).with_axis_changed(Axis::Cells, None, atlas.n_cells);
-        if schema.n_genes().is_none() {
-            output = output.with_axis_changed(Axis::Genes, None, atlas.n_genes);
-        }
-        let origin = Aggregate {
-            input: Arc::clone(self),
-            by,
-            layer,
-            how,
-            centroids: centroids.map(|embedding| embedding.name),
-        };
-        let state = NodeState::aggregated(self.state(), output, &origin);
-        let scan = Scan::of_aggregate(
-            self.state().source.to_string(),
-            atlas,
-            kyto_core::GeneIds::clone(&self.state().gene_ids),
-            origin,
-        );
-        Ok(Arc::new(Self::Scan(Node::new(Input::none(), scan, state))))
+        Ok(by)
     }
 
     /// This plan's steps above its root replayed onto `store`, a plan over the store
@@ -343,13 +396,18 @@ fn groups_by(dtype: &ColumnDtype) -> bool {
 /// The schema the aggregation of `input` by `by` writes, sizes as upper bounds.
 fn aggregated_schema(
     input: &Plan,
-    by: &str,
+    by: &[String],
     layer: &str,
     how: AggregateHow,
     centroids: Option<&EmbeddingSchema>,
 ) -> AtlasSchema {
     let schema = input.schema();
-    let n_groups = groups_bound(input, by);
+    // Combinations: at most the cells, and at most the product of each column's bound.
+    let n_groups = by
+        .iter()
+        .map(|column| groups_bound(input, column))
+        .fold(1_u64, u64::saturating_mul)
+        .min(schema.n_cells);
     let n_genes = schema.n_genes;
     let stored = schema
         .layers
@@ -359,14 +417,14 @@ fn aggregated_schema(
             (stored.dtype, stored.nnz)
         });
     let nnz = stored.1.min(n_groups.saturating_mul(n_genes));
-    let by_dtype = schema
-        .cells
-        .columns
-        .iter()
-        .find(|column| column.name == by)
-        .map_or(ColumnDtype::String, |column| column.dtype);
     let mut cells = vec![ColumnSchema::new(CELL_ID, ColumnDtype::String)];
-    if by != CELL_ID {
+    for by in by.iter().filter(|by| *by != CELL_ID) {
+        let by_dtype = schema
+            .cells
+            .columns
+            .iter()
+            .find(|column| column.name == *by)
+            .map_or(ColumnDtype::String, |column| column.dtype);
         cells.push(ColumnSchema::new(by, by_dtype));
     }
     cells.push(ColumnSchema::new(GROUP_SIZE_COLUMN, ColumnDtype::Int64));

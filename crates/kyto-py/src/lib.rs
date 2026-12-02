@@ -10,6 +10,7 @@ pub mod atlas;
 pub mod chain;
 pub mod concat;
 pub mod convert;
+pub mod deseq2;
 pub mod errors;
 pub mod expr;
 pub mod feature_access;

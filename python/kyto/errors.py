@@ -185,6 +185,7 @@ class DuplicateIdError(KytoError, ValueError):
     Subclasses `KytoError` and `ValueError`. Raised with these codes:
 
     - ``KY-E101``: IDs written to a store are not unique.
+    - ``KY-E130``: Two groups of a multi-column aggregate step have one name (their values joined with `_`).
 
     See `KytoError` for the parameters and attributes.
 
@@ -524,6 +525,7 @@ class PlanError(KytoError, ValueError):
 
     Subclasses `KytoError` and `ValueError`. Raised with these codes:
 
+    - ``KY-E129``: The samples of a pseudobulk test cannot be fitted (found when the plan runs).
     - ``KY-E215``: A plan method is given an argument value outside what it accepts.
     - ``KY-E216``: A plan that ends in a sink is extended with another step.
     - ``KY-E217``: Text given to from_json is not a plan JSON, or breaks its format.
@@ -535,9 +537,9 @@ class PlanError(KytoError, ValueError):
 
     Examples
     --------
-    >>> error = PlanError("KY-E215", function="pca", parameter="n_components", value="0", problem="a PCA needs at least one component", accepted="an int from 1 to 2000")
+    >>> error = PlanError("KY-E129", condition="condition", problem="2 samples for 2 coefficients leave no replicate to estimate a dispersion", fix="aggregate more samples per condition, or drop a covariate")
     >>> error.code
-    'KY-E215'
+    'KY-E129'
     >>> isinstance(error, ValueError)
     True
     """
@@ -884,6 +886,29 @@ _REGISTRY: Final[dict[str, _Entry]] = {
         fields=(
             _Field("by", "str"),
             _Field("problem", "str"),
+        ),
+    ),
+    "KY-E129": _Entry(
+        class_name="PlanError",
+        message="differential_expression(condition='{condition}') cannot fit its samples: {problem}",
+        hint="to fit, {fix}",
+        docs_url="https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e129",
+        fields=(
+            _Field("condition", "str"),
+            _Field("problem", "str"),
+            _Field("fix", "str"),
+        ),
+    ),
+    "KY-E130": _Entry(
+        class_name="DuplicateIdError",
+        message="aggregate(by=[{by}]) names two groups '{name}': the values ({first}) and ({second}) both join to it with '_'",
+        hint="the groups become cells, and cell IDs are unique: recode one of the columns before aggregate so no two combinations join to one name (with_cells(...) to replace '_' in its values, for example), or group by fewer columns",
+        docs_url="https://github.com/datavil/kyto/blob/main/docs/errors.md#ky-e130",
+        fields=(
+            _Field("by", "str"),
+            _Field("name", "str"),
+            _Field("first", "str"),
+            _Field("second", "str"),
         ),
     ),
     "KY-E201": _Entry(
